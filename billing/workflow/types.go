@@ -1,0 +1,179 @@
+package workflow
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"encore.app/billing/money"
+)
+
+// Signal and query names. They are part of the workflow's contract with the
+// outside world, so they are exported and referenced by name rather than
+// duplicated as string literals in the service package.
+const (
+	// AddLineItemSignal carries an AddLineItemRequest.
+	AddLineItemSignal = "add-line-item"
+	// CloseBillSignal carries a CloseBillRequest.
+	CloseBillSignal = "close-bill"
+	// GetBillQuery returns the live BillState.
+	GetBillQuery = "get-bill"
+)
+
+// WorkflowType is the registered name of BillWorkflow. The list endpoint
+// filters on it via the visibility API.
+const WorkflowType = "BillWorkflow"
+
+// Status is the lifecycle state of a bill.
+type Status string
+
+const (
+	// StatusOpen means the bill accepts new line items.
+	StatusOpen Status = "open"
+	// StatusClosing means a close has been requested and the charge is in
+	// flight. New line items are rejected from this point on.
+	StatusClosing Status = "closing"
+	// StatusClosed means the bill is sealed and the workflow has completed.
+	StatusClosed Status = "closed"
+)
+
+// CloseReason records what ended the billing period.
+type CloseReason string
+
+const (
+	// CloseReasonManual means an operator or upstream service signalled close.
+	CloseReasonManual CloseReason = "manual"
+	// CloseReasonPeriodEnd means the durable timer reached period end.
+	CloseReasonPeriodEnd CloseReason = "period_end"
+)
+
+// ChargeStatus is the outcome of collecting the money for a closed bill.
+//
+// It is deliberately separate from Status: finalising an invoice and capturing
+// payment are two different facts, and a failed capture must not destroy a
+// correctly totalled bill.
+type ChargeStatus string
+
+const (
+	// ChargeSucceeded means the payment processor accepted the charge.
+	ChargeSucceeded ChargeStatus = "succeeded"
+	// ChargeSkipped means the bill totalled zero, so no charge was attempted.
+	ChargeSkipped ChargeStatus = "skipped"
+	// ChargeFailed means the charge activity exhausted its retries.
+	ChargeFailed ChargeStatus = "failed"
+)
+
+// BillInput starts a BillWorkflow. It is fully validated by the API layer
+// before the workflow is started; the workflow re-checks the essentials so a
+// bill can never be created in an unusable state.
+type BillInput struct {
+	BillID      string         `json:"bill_id"`
+	CustomerID  string         `json:"customer_id"`
+	Currency    money.Currency `json:"currency"`
+	PeriodStart time.Time      `json:"period_start"`
+	PeriodEnd   time.Time      `json:"period_end"`
+}
+
+// validate checks the invariants a bill cannot function without. The API layer
+// validates first and returns a proper HTTP error; this is the backstop for a
+// workflow started by any other route.
+func (in BillInput) validate() error {
+	switch {
+	case in.BillID == "":
+		return errors.New("bill_id is required")
+	case in.CustomerID == "":
+		return errors.New("customer_id is required")
+	case !in.Currency.Valid():
+		return fmt.Errorf("unsupported currency %q", in.Currency)
+	case in.PeriodEnd.Before(in.PeriodStart):
+		return errors.New("period_end must not precede period_start")
+	}
+	return nil
+}
+
+// AddLineItemRequest is the add-line-item signal payload.
+//
+// ID is a required idempotency key. Signal delivery is at-least-once, so the
+// same signal can arrive twice; the workflow dedupes on this field. The API
+// generates an ID when the client does not supply one, which keeps the workflow
+// free of non-deterministic ID generation.
+type AddLineItemRequest struct {
+	ID          string      `json:"id"`
+	Description string      `json:"description"`
+	Amount      money.Money `json:"amount"`
+}
+
+// CloseBillRequest is the close-bill signal payload.
+type CloseBillRequest struct {
+	Reason CloseReason `json:"reason"`
+}
+
+// LineItem is an accrued fee on a bill.
+type LineItem struct {
+	ID          string      `json:"id"`
+	Description string      `json:"description"`
+	Amount      money.Money `json:"amount"`
+	AddedAt     time.Time   `json:"added_at"`
+}
+
+// BillState is the live state of a bill, returned by the GetBillQuery handler
+// and embedded in the final Invoice.
+type BillState struct {
+	BillID      string         `json:"bill_id"`
+	CustomerID  string         `json:"customer_id"`
+	Currency    money.Currency `json:"currency"`
+	Status      Status         `json:"status"`
+	PeriodStart time.Time      `json:"period_start"`
+	PeriodEnd   time.Time      `json:"period_end"`
+	LineItems   []LineItem     `json:"line_items"`
+	// Total is maintained incrementally as items are accrued, so both the live
+	// query and the final invoice report the same figure.
+	Total       money.Money `json:"total"`
+	ClosedAt    *time.Time  `json:"closed_at,omitempty"`
+	CloseReason CloseReason `json:"close_reason,omitempty"`
+}
+
+// clone returns a deep-enough copy for handing to a query caller: the LineItems
+// slice is copied so the caller never aliases live workflow state.
+func (s *BillState) clone() BillState {
+	out := *s
+	out.LineItems = append([]LineItem(nil), s.LineItems...)
+	if s.ClosedAt != nil {
+		at := *s.ClosedAt
+		out.ClosedAt = &at
+	}
+	return out
+}
+
+// ChargeResult records what happened when we tried to collect the money.
+type ChargeResult struct {
+	Status ChargeStatus `json:"status"`
+	// Reference is the payment processor's identifier for the charge. Empty
+	// when the charge was skipped or failed.
+	Reference string `json:"reference,omitempty"`
+	// Error is the final failure message when Status is ChargeFailed.
+	Error string `json:"error,omitempty"`
+	// AttemptedAt is unset when the charge was skipped.
+	AttemptedAt *time.Time `json:"attempted_at,omitempty"`
+}
+
+// Invoice is the workflow's return value: the sealed bill plus the outcome of
+// collecting it. It satisfies requirement 3 — the total being charged and every
+// line item being charged.
+type Invoice struct {
+	Bill   BillState    `json:"bill"`
+	Charge ChargeResult `json:"charge"`
+}
+
+// ChargeRequest is the ChargeBill activity's argument.
+type ChargeRequest struct {
+	BillID     string      `json:"bill_id"`
+	CustomerID string      `json:"customer_id"`
+	Total      money.Money `json:"total"`
+	ItemCount  int         `json:"item_count"`
+}
+
+// ChargeReceipt is the ChargeBill activity's result.
+type ChargeReceipt struct {
+	Reference string `json:"reference"`
+}
