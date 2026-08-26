@@ -162,15 +162,15 @@ func TestResolvePeriod(t *testing.T) {
 	}
 }
 
-func TestValidateCreateBill(t *testing.T) {
+func TestParseCreateBill(t *testing.T) {
 	t.Parallel()
 
-	in, err := ValidateCreateBill(&CreateBillParams{
+	in, err := ParseCreateBill(&CreateBillParams{
 		CustomerID: "  cust_42  ",
 		Currency:   "usd",
 	}, testNow)
 	if err != nil {
-		t.Fatalf("ValidateCreateBill: %v", err)
+		t.Fatalf("ParseCreateBill: %v", err)
 	}
 
 	if in.CustomerID != "cust_42" {
@@ -187,7 +187,7 @@ func TestValidateCreateBill(t *testing.T) {
 	}
 }
 
-func TestValidateCreateBillRejectsBadInput(t *testing.T) {
+func TestParseCreateBillRejectsBadInput(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]*CreateBillParams{
@@ -205,22 +205,22 @@ func TestValidateCreateBillRejectsBadInput(t *testing.T) {
 
 	for name, params := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, err := ValidateCreateBill(params, testNow)
+			_, err := ParseCreateBill(params, testNow)
 			requireCode(t, err, errs.InvalidArgument)
 		})
 	}
 }
 
-func TestValidateLineItem(t *testing.T) {
+func TestParseLineItem(t *testing.T) {
 	t.Parallel()
 
-	item, err := ValidateLineItem(&AddLineItemParams{
+	item, err := ParseLineItem(&AddLineItemParams{
 		Description:      "  API calls  ",
 		AmountMinorUnits: 1999,
 		Currency:         "usd",
 	}, money.USD, "generated-id")
 	if err != nil {
-		t.Fatalf("ValidateLineItem: %v", err)
+		t.Fatalf("ParseLineItem: %v", err)
 	}
 
 	if item.ID != "generated-id" {
@@ -234,17 +234,17 @@ func TestValidateLineItem(t *testing.T) {
 	}
 }
 
-func TestValidateLineItemKeepsClientIdempotencyKey(t *testing.T) {
+func TestParseLineItemKeepsClientIdempotencyKey(t *testing.T) {
 	t.Parallel()
 
-	item, err := ValidateLineItem(&AddLineItemParams{
+	item, err := ParseLineItem(&AddLineItemParams{
 		ID:               " client-key-1 ",
 		Description:      "API calls",
 		AmountMinorUnits: 1999,
 		Currency:         "USD",
 	}, money.USD, "generated-id")
 	if err != nil {
-		t.Fatalf("ValidateLineItem: %v", err)
+		t.Fatalf("ParseLineItem: %v", err)
 	}
 	if item.ID != "client-key-1" {
 		t.Errorf("id = %q, want the client's key %q", item.ID, "client-key-1")
@@ -252,16 +252,16 @@ func TestValidateLineItemKeepsClientIdempotencyKey(t *testing.T) {
 }
 
 // A credit or adjustment is an ordinary line item.
-func TestValidateLineItemAllowsNegativeAmount(t *testing.T) {
+func TestParseLineItemAllowsNegativeAmount(t *testing.T) {
 	t.Parallel()
 
-	item, err := ValidateLineItem(&AddLineItemParams{
+	item, err := ParseLineItem(&AddLineItemParams{
 		Description:      "Loyalty credit",
 		AmountMinorUnits: -500,
 		Currency:         "GEL",
 	}, money.GEL, "generated-id")
 	if err != nil {
-		t.Fatalf("ValidateLineItem: %v", err)
+		t.Fatalf("ParseLineItem: %v", err)
 	}
 	if item.Amount.Amount != -500 {
 		t.Errorf("amount = %d, want -500", item.Amount.Amount)
@@ -270,10 +270,10 @@ func TestValidateLineItemAllowsNegativeAmount(t *testing.T) {
 
 // Requirement 6. Encore's errs has no 422, so the closest honest code is 400
 // invalid_argument.
-func TestValidateLineItemRejectsCurrencyMismatch(t *testing.T) {
+func TestParseLineItemRejectsCurrencyMismatch(t *testing.T) {
 	t.Parallel()
 
-	_, err := ValidateLineItem(&AddLineItemParams{
+	_, err := ParseLineItem(&AddLineItemParams{
 		Description:      "Tbilisi surcharge",
 		AmountMinorUnits: 500,
 		Currency:         "GEL",
@@ -285,7 +285,7 @@ func TestValidateLineItemRejectsCurrencyMismatch(t *testing.T) {
 	}
 }
 
-func TestValidateLineItemRejectsBadInput(t *testing.T) {
+func TestParseLineItemRejectsBadInput(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]*AddLineItemParams{
@@ -300,7 +300,7 @@ func TestValidateLineItemRejectsBadInput(t *testing.T) {
 
 	for name, params := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, err := ValidateLineItem(params, money.USD, "generated-id")
+			_, err := ParseLineItem(params, money.USD, "generated-id")
 			requireCode(t, err, errs.InvalidArgument)
 		})
 	}
@@ -333,12 +333,12 @@ func TestParseStatusFilter(t *testing.T) {
 	}
 }
 
-func TestValidateListParams(t *testing.T) {
+func TestParseListParams(t *testing.T) {
 	t.Parallel()
 
-	status, customerID, pageSize, err := ValidateListParams(&ListBillsParams{})
+	status, customerID, pageSize, err := ParseListParams(&ListBillsParams{})
 	if err != nil {
-		t.Fatalf("ValidateListParams: %v", err)
+		t.Fatalf("ParseListParams: %v", err)
 	}
 	if status != StatusFilterAll || customerID != "" {
 		t.Errorf("got status=%q customer=%q, want both empty", status, customerID)
@@ -347,13 +347,13 @@ func TestValidateListParams(t *testing.T) {
 		t.Errorf("page_size = %d, want the default %d", pageSize, defaultPageSize)
 	}
 
-	if _, _, _, err := ValidateListParams(&ListBillsParams{PageSize: maxPageSize + 1}); err == nil {
+	if _, _, _, err := ParseListParams(&ListBillsParams{PageSize: maxPageSize + 1}); err == nil {
 		t.Error("page_size above the cap should be rejected")
 	} else {
 		requireCode(t, err, errs.InvalidArgument)
 	}
 
-	if _, _, _, err := ValidateListParams(&ListBillsParams{CustomerID: "cust 42"}); err == nil {
+	if _, _, _, err := ParseListParams(&ListBillsParams{CustomerID: "cust 42"}); err == nil {
 		t.Error("malformed customer_id should be rejected")
 	} else {
 		requireCode(t, err, errs.InvalidArgument)
@@ -433,7 +433,7 @@ func TestResolvePeriodRejectsAnAlreadyElapsedPeriod(t *testing.T) {
 	_, _, err := ResolvePeriod(testNow, &lastYearStart, &lastYearEnd)
 	requireCode(t, err, errs.InvalidArgument)
 
-	_, err = ValidateCreateBill(&CreateBillParams{
+	_, err = ParseCreateBill(&CreateBillParams{
 		CustomerID:  "cust_42",
 		Currency:    "USD",
 		PeriodStart: &lastYearStart,
@@ -459,7 +459,7 @@ func TestResolvePeriodAcceptsAVeryShortPeriod(t *testing.T) {
 
 // The idempotency key is stored in workflow history and in the dedupe map, so
 // it is bounded like every other client-supplied string.
-func TestValidateLineItemRejectsUnusableIdempotencyKey(t *testing.T) {
+func TestParseLineItemRejectsUnusableIdempotencyKey(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]string{
@@ -471,7 +471,7 @@ func TestValidateLineItemRejectsUnusableIdempotencyKey(t *testing.T) {
 
 	for name, id := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, err := ValidateLineItem(&AddLineItemParams{
+			_, err := ParseLineItem(&AddLineItemParams{
 				ID:               id,
 				Description:      "API calls",
 				AmountMinorUnits: 1999,
@@ -482,7 +482,7 @@ func TestValidateLineItemRejectsUnusableIdempotencyKey(t *testing.T) {
 	}
 }
 
-func TestValidateLineItemAcceptsCommonIdempotencyKeyShapes(t *testing.T) {
+func TestParseLineItemAcceptsCommonIdempotencyKeyShapes(t *testing.T) {
 	t.Parallel()
 
 	for _, id := range []string{
@@ -491,14 +491,14 @@ func TestValidateLineItemAcceptsCommonIdempotencyKeyShapes(t *testing.T) {
 		"stripe:in_1P0abcXYZ",                  // upstream reference
 		"orders/2026-08/17",                    // path-like key
 	} {
-		item, err := ValidateLineItem(&AddLineItemParams{
+		item, err := ParseLineItem(&AddLineItemParams{
 			ID:               id,
 			Description:      "API calls",
 			AmountMinorUnits: 1999,
 			Currency:         "USD",
 		}, money.USD, "generated-id")
 		if err != nil {
-			t.Errorf("ValidateLineItem with id %q: %v", id, err)
+			t.Errorf("ParseLineItem with id %q: %v", id, err)
 			continue
 		}
 		if item.ID != id {

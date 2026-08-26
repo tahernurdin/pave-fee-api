@@ -98,7 +98,9 @@ The bill's lifecycle:
 billing/
 ├── billing.go        //encore:service — Temporal client, worker, graceful shutdown
 ├── api.go            the five endpoints
-├── validate.go       every validation rule, as free functions
+├── validate.go       every validation rule, as free functions; AddLineItemParams
+│                     also gets a Validate(), so Encore rejects a malformed item
+│                     before the handler queries Temporal
 ├── types.go          wire types
 ├── config.go/.cue    Temporal address per environment
 ├── money/            exact money type

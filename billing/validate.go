@@ -139,12 +139,15 @@ func ResolvePeriod(now time.Time, start, end *time.Time) (time.Time, time.Time, 
 	return resolvedStart, resolvedEnd, nil
 }
 
-// ValidateCreateBill turns a create request into the workflow input, or into
-// the error the client should see. It is a free function, and deliberately not
-// a method: the service struct dials Temporal when Encore initialises it, so
-// keeping validation off it is what lets these rules be unit tested without a
-// running Temporal server.
-func ValidateCreateBill(params *CreateBillParams, now time.Time) (workflow.BillInput, error) {
+// ParseCreateBill turns a create request into the workflow input, or into the
+// error the client should see. It parses rather than merely validating: the
+// caller gets the trimmed customer id, the typed currency and the resolved
+// period back, so there is no second pass that could disagree with this one.
+//
+// It is a free function, and deliberately not a method: the service struct
+// dials Temporal when Encore initialises it, so keeping validation off it is
+// what lets these rules be unit tested without a running Temporal server.
+func ParseCreateBill(params *CreateBillParams, now time.Time) (workflow.BillInput, error) {
 	if params == nil {
 		return workflow.BillInput{}, errs.B().Code(errs.InvalidArgument).Msg("missing request body").Err()
 	}
@@ -175,30 +178,85 @@ func ValidateCreateBill(params *CreateBillParams, now time.Time) (workflow.BillI
 	}, nil
 }
 
-// ValidateLineItem turns an add-item request into the signal payload.
-//
-// generatedID is used when the client supplies no idempotency key. It is passed
-// in rather than generated here so this function stays pure and its output is
-// predictable in tests.
-func ValidateLineItem(params *AddLineItemParams, billCurrency money.Currency, generatedID string) (workflow.AddLineItemRequest, error) {
+// lineItemFields are the parts of an add-item request that can be checked
+// without knowing anything about the bill it is destined for.
+type lineItemFields struct {
+	description string
+	currency    money.Currency
+	amount      money.Money
+	id          string // empty when the client supplied no idempotency key
+}
+
+// parseLineItemFields applies every rule that needs only the request itself,
+// which is what lets those rules run in Validate before the API layer spends a
+// Temporal query discovering the bill's currency.
+func parseLineItemFields(params *AddLineItemParams) (lineItemFields, error) {
 	if params == nil {
-		return workflow.AddLineItemRequest{}, errs.B().Code(errs.InvalidArgument).Msg("missing request body").Err()
+		return lineItemFields{}, errs.B().Code(errs.InvalidArgument).Msg("missing request body").Err()
 	}
 
 	description := strings.TrimSpace(params.Description)
 	switch {
 	case description == "":
-		return workflow.AddLineItemRequest{}, errs.B().Code(errs.InvalidArgument).
+		return lineItemFields{}, errs.B().Code(errs.InvalidArgument).
 			Msg("description is required").Err()
 	case len(description) > maxDescriptionLen:
-		return workflow.AddLineItemRequest{}, errs.B().Code(errs.InvalidArgument).
+		return lineItemFields{}, errs.B().Code(errs.InvalidArgument).
 			Msgf("description must be at most %d bytes", maxDescriptionLen).Err()
 	}
 
 	currency, err := money.ParseCurrency(params.Currency)
 	if err != nil {
-		return workflow.AddLineItemRequest{}, errs.B().Code(errs.InvalidArgument).
+		return lineItemFields{}, errs.B().Code(errs.InvalidArgument).
 			Msgf("currency must be one of USD, GEL; got %q", params.Currency).Err()
+	}
+
+	amount, err := money.New(params.AmountMinorUnits, currency)
+	if err != nil {
+		return lineItemFields{}, errs.B().Code(errs.InvalidArgument).Msg(err.Error()).Err()
+	}
+	if amount.IsZero() {
+		return lineItemFields{}, errs.B().Code(errs.InvalidArgument).
+			Msg("amount_minor_units must not be zero").Err()
+	}
+
+	id := strings.TrimSpace(params.ID)
+	if id != "" && !itemIDPattern.MatchString(id) {
+		return lineItemFields{}, errs.B().Code(errs.InvalidArgument).
+			Msgf("id must be at most %d characters of [A-Za-z0-9._:@/-]", maxItemIDLen).Err()
+	}
+
+	return lineItemFields{description: description, currency: currency, amount: amount, id: id}, nil
+}
+
+// Validate is Encore's request-validation hook: it is never called from this
+// package, but Encore type-asserts the request payload for it and calls it
+// after deserialising the body, before the handler.
+//
+// This is the one request type that earns a hook. AddLineItem has to query
+// Temporal for the bill's currency before it can finish validating, so running
+// the bill-independent rules here spares that round-trip on a malformed body.
+// CreateBill and ListBills validate as their first statement, so a hook on
+// those types would only do the same work twice — which is why they have none.
+//
+// Only the bill-independent rules can live here; the currency match needs the
+// bill, and stays in ParseLineItem.
+func (p *AddLineItemParams) Validate() error {
+	_, err := parseLineItemFields(p)
+	return err
+}
+
+// ParseLineItem turns an add-item request into the signal payload. It is
+// parseLineItemFields plus the two things that need context the request does
+// not carry: the bill's currency, and an id to fall back on.
+//
+// generatedID is used when the client supplies no idempotency key. It is passed
+// in rather than generated here so this function stays pure and its output is
+// predictable in tests.
+func ParseLineItem(params *AddLineItemParams, billCurrency money.Currency, generatedID string) (workflow.AddLineItemRequest, error) {
+	fields, err := parseLineItemFields(params)
+	if err != nil {
+		return workflow.AddLineItemRequest{}, err
 	}
 
 	// One currency per bill. Adding a GEL fee to a USD bill would need an
@@ -206,28 +264,15 @@ func ValidateLineItem(params *AddLineItemParams, billCurrency money.Currency, ge
 	// invent on the client's behalf.
 	//
 	// Encore's errs has no 422, so this is a 400 invalid_argument.
-	if currency != billCurrency {
+	if fields.currency != billCurrency {
 		return workflow.AddLineItemRequest{}, errs.B().Code(errs.InvalidArgument).
-			Meta("bill_currency", string(billCurrency), "item_currency", string(currency)).
-			Msgf("bill is denominated in %s; cannot add a %s line item", billCurrency, currency).Err()
+			Meta("bill_currency", string(billCurrency), "item_currency", string(fields.currency)).
+			Msgf("bill is denominated in %s; cannot add a %s line item", billCurrency, fields.currency).Err()
 	}
 
-	amount, err := money.New(params.AmountMinorUnits, currency)
-	if err != nil {
-		return workflow.AddLineItemRequest{}, errs.B().Code(errs.InvalidArgument).Msg(err.Error()).Err()
-	}
-	if amount.IsZero() {
-		return workflow.AddLineItemRequest{}, errs.B().Code(errs.InvalidArgument).
-			Msg("amount_minor_units must not be zero").Err()
-	}
-
-	id := strings.TrimSpace(params.ID)
-	switch {
-	case id == "":
+	id := fields.id
+	if id == "" {
 		id = generatedID
-	case !itemIDPattern.MatchString(id):
-		return workflow.AddLineItemRequest{}, errs.B().Code(errs.InvalidArgument).
-			Msgf("id must be at most %d characters of [A-Za-z0-9._:@/-]", maxItemIDLen).Err()
 	}
 	if id == "" {
 		return workflow.AddLineItemRequest{}, errs.B().Code(errs.Internal).
@@ -236,8 +281,8 @@ func ValidateLineItem(params *AddLineItemParams, billCurrency money.Currency, ge
 
 	return workflow.AddLineItemRequest{
 		ID:          id,
-		Description: description,
-		Amount:      amount,
+		Description: fields.description,
+		Amount:      fields.amount,
 	}, nil
 }
 
@@ -253,8 +298,8 @@ func ParseStatusFilter(s string) (StatusFilter, error) {
 	}
 }
 
-// ValidateListParams normalises the list request.
-func ValidateListParams(params *ListBillsParams) (StatusFilter, string, int, error) {
+// ParseListParams normalises the list request.
+func ParseListParams(params *ListBillsParams) (StatusFilter, string, int, error) {
 	if params == nil {
 		return StatusFilterAll, "", defaultPageSize, nil
 	}

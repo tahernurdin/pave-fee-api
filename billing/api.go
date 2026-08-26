@@ -35,7 +35,7 @@ import (
 //
 //encore:api public method=POST path=/bills
 func (s *Service) CreateBill(ctx context.Context, params *CreateBillParams) (*CreateBillResponse, error) {
-	in, err := ValidateCreateBill(params, time.Now())
+	in, err := ParseCreateBill(params, time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +169,7 @@ func (s *Service) AddLineItem(ctx context.Context, id string, params *AddLineIte
 		return nil, closedBillError(id, state.Status)
 	}
 
-	item, err := ValidateLineItem(params, state.Currency, uuid.NewString())
+	item, err := ParseLineItem(params, state.Currency, uuid.NewString())
 	if err != nil {
 		return nil, err
 	}
@@ -247,7 +247,7 @@ func (s *Service) CloseBill(ctx context.Context, id string) (*CloseBillResponse,
 //
 //encore:api public method=GET path=/bills
 func (s *Service) ListBills(ctx context.Context, params *ListBillsParams) (*ListBillsResponse, error) {
-	status, customerID, pageSize, err := ValidateListParams(params)
+	status, customerID, pageSize, err := ParseListParams(params)
 	if err != nil {
 		return nil, err
 	}
