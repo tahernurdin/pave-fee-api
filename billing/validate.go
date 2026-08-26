@@ -33,15 +33,29 @@ const (
 var customerIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 // Pagination bounds for the list endpoint.
+//
+// maxListFetches caps how many Temporal pages one request will walk while
+// filtering client-side. Without it, a customer filter that matches nothing in
+// a large archive would scan the whole thing.
 const (
 	defaultPageSize = 50
 	maxPageSize     = 200
+	maxListFetches  = 10
 )
 
-// maxDescriptionLen bounds a line item's description. Workflow history is
-// finite, so unbounded strings on an append-only structure are a real limit
-// rather than a theoretical one.
-const maxDescriptionLen = 512
+// Bounds on client-supplied strings. Workflow history is finite and a bill is
+// append-only, so unbounded input is a real limit rather than a theoretical
+// one: enough oversized line items will push a bill past Temporal's history
+// cap and terminate it.
+const (
+	maxDescriptionLen = 512
+	maxItemIDLen      = 128
+)
+
+// itemIDPattern bounds a client-supplied idempotency key. It is deliberately
+// permissive about shape — a UUID, a ULID and an upstream invoice reference all
+// pass — but not about size or whitespace.
+var itemIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:@/-]{1,128}$`)
 
 // StatusFilter selects which bills the list endpoint returns.
 type StatusFilter string
@@ -112,6 +126,16 @@ func ResolvePeriod(now time.Time, start, end *time.Time) (time.Time, time.Time, 
 			Msgf("period_end (%s) must be after period_start (%s)",
 				resolvedEnd.Format(time.RFC3339), resolvedStart.Format(time.RFC3339)).Err()
 	}
+
+	// A period that is already over would be closed and charged by the workflow
+	// the instant it started, so the caller would be handed a 201 and a bill
+	// reported as open that is neither. Refuse it instead of lying about it.
+	if !resolvedEnd.After(now.UTC()) {
+		return time.Time{}, time.Time{}, errs.B().Code(errs.InvalidArgument).
+			Msgf("period_end (%s) has already passed; cannot open a bill for a period that is over",
+				resolvedEnd.Format(time.RFC3339)).Err()
+	}
+
 	return resolvedStart, resolvedEnd, nil
 }
 
@@ -198,8 +222,12 @@ func ValidateLineItem(params *AddLineItemParams, billCurrency money.Currency, ge
 	}
 
 	id := strings.TrimSpace(params.ID)
-	if id == "" {
+	switch {
+	case id == "":
 		id = generatedID
+	case !itemIDPattern.MatchString(id):
+		return workflow.AddLineItemRequest{}, errs.B().Code(errs.InvalidArgument).
+			Msgf("id must be at most %d characters of [A-Za-z0-9._:@/-]", maxItemIDLen).Err()
 	}
 	if id == "" {
 		return workflow.AddLineItemRequest{}, errs.B().Code(errs.Internal).

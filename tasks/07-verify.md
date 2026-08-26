@@ -19,9 +19,9 @@
   - [x] `GET /bills?status=closed` lists it (req 5)
 - [x] Temporal Web UI at :8233 — completed workflow, signals visible in history.
 - [x] Restart resilience: kill and restart `encore run` mid-bill; state survives.
-- [ ] Run `/code-review` over the branch — the challenge explicitly asks for a critical AI review
+- [x] Run `/code-review` over the branch — the challenge explicitly asks for a critical AI review
       before submission.
-- [ ] Final commit.
+- [x] Final commit.
 
 ## Results
 
@@ -55,3 +55,30 @@ doing its job.
 
 **Bugs found and fixed:** see [05-api.md](05-api.md) — a duplicate create silently returning 201, and
 a Go layout string leaking into a client-facing error message.
+
+## Code review
+
+Ran `/code-review high` over the branch. It found eight issues, all edge cases rather than broken
+happy paths. Seven were fixed; one is documented instead.
+
+| Finding | Resolution |
+|---|---|
+| 202 returned for an item the workflow drops, when the add lands while the charge is running | Workflow drains and rejects on the signal channel again *after* `collect`, so the item is rejected and logged rather than discarded unread. The HTTP response is still optimistic in that window — now stated honestly in the README rather than claimed as handled. |
+| `CreateBill` reports `status: open` + 201 for a period that has already elapsed, which the workflow closes and charges instantly | `ResolvePeriod` rejects a `period_end` in the past with 400. |
+| `ListBills`' client-side customer filter ran after paging, so a page could come back empty with a continuation token | The endpoint now walks up to `maxListFetches` Temporal pages to fill a page. |
+| Bills created while the search attribute was unregistered are invisible to later server-side filtering | **Documented**, not fixed. Backfilling attributes onto existing executions is out of scope; in production the attribute is provisioned with the namespace, not at app startup. |
+| `CloseBill` mapped a terminated/failed workflow to 503 Unavailable — a retryable code for a permanently dead bill — disagreeing with `GetBill` | `temporalError` now recognises terminated/cancelled/timed-out/failed executions and returns `Internal`. |
+| Client-supplied idempotency key was completely unbounded while `description` was capped | Bounded to 128 chars of `[A-Za-z0-9._:@/-]`; UUIDs, ULIDs and upstream references still pass. |
+| `CreateBill` wrapped every non-already-started error as `Unavailable`, so a permanent failure invited infinite retries | Routed through the shared `temporalError` mapper. |
+| `registerSearchAttributes` used `context.Background()` with no deadline inside `initService` | Bounded to 10s, so a wedged Temporal frontend degrades instead of hanging startup. |
+
+Also: `go mod tidy` moved `github.com/google/uuid` out of `// indirect`.
+
+Two things the review checked and correctly did **not** flag: `Money.Decimal`'s `MinInt64` negation
+is right at both bounds, and the three workflow-id options really do produce the
+`*serviceerror.WorkflowExecutionAlreadyStarted` the code matches on.
+
+New tests cover every fix: an item arriving mid-charge, an already-elapsed period, a very short
+period, unusable idempotency keys, and the key shapes that must keep working.
+
+Regression sweep after the fixes — 12/12 as expected, including the two new rules.

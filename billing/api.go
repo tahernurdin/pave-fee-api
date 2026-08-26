@@ -75,7 +75,7 @@ func (s *Service) CreateBill(ctx context.Context, params *CreateBillParams) (*Cr
 				Msgf("a bill already exists for customer %q in period %s",
 					in.CustomerID, in.PeriodStart.Format(periodLayout)).Err()
 		}
-		return nil, errs.WrapCode(err, errs.Unavailable, "could not open bill")
+		return nil, temporalError(err, in.BillID)
 	}
 
 	rlog.Info("bill opened",
@@ -264,30 +264,44 @@ func (s *Service) ListBills(ctx context.Context, params *ListBillsParams) (*List
 		serverSideCustomerID = customerID
 	}
 
-	resp, err := s.client.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
-		Query:         visibilityQuery(status, serverSideCustomerID),
-		PageSize:      int32(pageSize),
-		NextPageToken: token,
-	})
-	if err != nil {
-		return nil, errs.WrapCode(err, errs.Unavailable, "could not list bills")
-	}
+	// When the customer filter runs here rather than at the server, a whole
+	// Temporal page can be filtered away to nothing. Returning that as an empty
+	// page with a continuation token would make the caller drive the paging
+	// loop, so keep fetching until the page has something in it — bounded, so
+	// one request can never turn into an unbounded scan of the archive.
+	bills := make([]BillSummary, 0, pageSize)
+	nextToken := token
 
-	bills := make([]BillSummary, 0, len(resp.GetExecutions()))
-	for _, execution := range resp.GetExecutions() {
-		summary, ok := toBillSummary(execution)
-		switch {
-		case !ok:
-			continue
-		case serverSideCustomerID == "" && customerID != "" && summary.CustomerID != customerID:
-			continue
+	for range maxListFetches {
+		resp, err := s.client.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+			Query:         visibilityQuery(status, serverSideCustomerID),
+			PageSize:      int32(pageSize),
+			NextPageToken: nextToken,
+		})
+		if err != nil {
+			return nil, errs.WrapCode(err, errs.Unavailable, "could not list bills")
 		}
-		bills = append(bills, summary)
+
+		for _, execution := range resp.GetExecutions() {
+			summary, ok := toBillSummary(execution)
+			switch {
+			case !ok:
+				continue
+			case serverSideCustomerID == "" && customerID != "" && summary.CustomerID != customerID:
+				continue
+			}
+			bills = append(bills, summary)
+		}
+
+		nextToken = resp.GetNextPageToken()
+		if len(bills) >= pageSize || len(nextToken) == 0 {
+			break
+		}
 	}
 
 	return &ListBillsResponse{
 		Bills:         bills,
-		NextPageToken: encodePageToken(resp.GetNextPageToken()),
+		NextPageToken: encodePageToken(nextToken),
 	}, nil
 }
 
@@ -335,6 +349,23 @@ func temporalError(err error, billID string) error {
 	var invalidArgument *serviceerror.InvalidArgument
 	if errors.As(err, &invalidArgument) {
 		return errs.WrapCode(err, errs.InvalidArgument, "temporal rejected the request")
+	}
+
+	// A terminated, cancelled, timed-out or failed workflow is a permanent
+	// state: there is no invoice and there never will be one. Reporting it as
+	// Unavailable would invite the client to retry forever. GetBill reaches the
+	// same conclusion from the execution status; this is the path taken when
+	// the news arrives as an error from waiting on the result instead.
+	var (
+		terminated   *temporal.TerminatedError
+		canceled     *temporal.CanceledError
+		timedOut     *temporal.TimeoutError
+		workflowFail *temporal.WorkflowExecutionError
+	)
+	if errors.As(err, &terminated) || errors.As(err, &canceled) ||
+		errors.As(err, &timedOut) || errors.As(err, &workflowFail) {
+		return errs.B().Code(errs.Internal).Cause(err).Meta("bill_id", billID).
+			Msgf("bill %q ended without producing an invoice", billID).Err()
 	}
 
 	return errs.WrapCode(err, errs.Unavailable, "temporal request failed")

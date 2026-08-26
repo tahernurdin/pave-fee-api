@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/testsuite"
 
 	"encore.app/billing/money"
@@ -365,4 +367,32 @@ func TestBillWorkflow_RejectsInvalidInput(t *testing.T) {
 			require.Error(t, env.GetWorkflowError())
 		})
 	}
+}
+
+// Requirement 4, the second in-workflow layer. Collecting the money can take
+// seconds and several retries, and an add arriving in that window must be
+// rejected rather than left unread on the channel and silently discarded when
+// the workflow completes.
+func TestBillWorkflow_RejectsItemsArrivingDuringTheCharge(t *testing.T) {
+	env := newTestEnv(t)
+
+	var charged ChargeRequest
+	expectCharge(env, &charged)
+
+	env.SetOnActivityStartedListener(func(*activity.Info, context.Context, converter.EncodedValues) {
+		env.SignalWorkflow(AddLineItemSignal, AddLineItemRequest{
+			ID: "item-mid-charge", Description: "far too late", Amount: usd(9999),
+		})
+	})
+
+	signalAt(env, 1*time.Hour, AddLineItemSignal,
+		AddLineItemRequest{ID: "item-1", Description: "API calls", Amount: usd(1999)})
+	signalAt(env, 2*time.Hour, CloseBillSignal, CloseBillRequest{Reason: CloseReasonManual})
+
+	env.ExecuteWorkflow(BillWorkflow, testInput(money.USD))
+	inv := completedInvoice(t, env)
+
+	require.Len(t, inv.Bill.LineItems, 1, "an item arriving mid-charge must not land on the bill")
+	require.Equal(t, usd(1999), inv.Bill.Total)
+	require.Equal(t, usd(1999), charged.Total, "the charge must be for the sealed total")
 }

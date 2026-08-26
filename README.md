@@ -411,16 +411,29 @@ Encore and run under plain `go test` too.
 
 ## Known limitations
 
-- **A small race on item adds.** The endpoint queries the bill for its currency and status, then
-  signals. A close arriving between the two is handled — Temporal reports the signal as `NotFound`
-  and the endpoint answers 409 — but this is two round trips where Temporal's Update API would be
-  one atomic call.
+- **A small race on item adds, and it is not fully closed.** The endpoint queries the bill for its
+  currency and status, then signals. If the bill closes in between there are two cases. Once the
+  workflow has *completed*, Temporal reports the signal as `NotFound` and the endpoint correctly
+  answers 409. But in the narrow window where the bill is sealed and the charge is still running, the
+  signal succeeds at the server and the caller gets a 202 for an item the workflow then rejects. The
+  workflow drains and logs those rather than discarding them silently, so the rejection is visible in
+  the history — but the HTTP response was optimistic. Closing this properly needs Temporal's Update
+  API, where the workflow itself accepts or rejects in one atomic call.
 - **`GET` after `POST /items` may not show the item yet.** That is what 202 is telling you.
 - **The list endpoint has no totals.** It reads Temporal's visibility index, which knows a workflow's
   identity, timing and status but not its internal state. Fetch a bill by id for its line items.
 - **`ChargeBill` is a mock.** It logs and returns a reference derived from the bill id.
 - **The worker runs in the Encore process.** It polls only while the service is up. Workflows are
   unaffected — their state is on the Temporal server — but nothing progresses while the API is down.
+- **Search attributes are not backfilled.** If `CustomerId` registration fails at startup, bills
+  created in that window carry no attribute. A later boot that registers it successfully will filter
+  server-side and silently omit those older bills. Backfilling attributes onto existing executions is
+  out of scope here; in production the attribute would be provisioned with the namespace rather than
+  at application startup.
+- **`page_size` is approximate when filtering client-side.** With no search attribute the customer
+  filter runs in the API, so the endpoint walks up to ten Temporal pages to fill a page rather than
+  returning an empty one with a continuation token. A response can therefore hold slightly more than
+  `page_size` bills.
 - **No authentication.** The endpoints are `public`. A real deployment would add an
   [auth handler](https://encore.dev/docs/go/develop/auth) and scope bills to the caller.
 

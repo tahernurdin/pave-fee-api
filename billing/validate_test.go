@@ -420,3 +420,89 @@ func TestPageTokenRoundTrip(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// A period that is already over would be closed and charged by the workflow the
+// instant it started, so opening one is refused rather than answered with a 201
+// and a bill described as open.
+func TestResolvePeriodRejectsAnAlreadyElapsedPeriod(t *testing.T) {
+	t.Parallel()
+
+	lastYearStart := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	lastYearEnd := time.Date(2025, 2, 1, 0, 0, 0, 0, time.UTC)
+
+	_, _, err := ResolvePeriod(testNow, &lastYearStart, &lastYearEnd)
+	requireCode(t, err, errs.InvalidArgument)
+
+	_, err = ValidateCreateBill(&CreateBillParams{
+		CustomerID:  "cust_42",
+		Currency:    "USD",
+		PeriodStart: &lastYearStart,
+		PeriodEnd:   &lastYearEnd,
+	}, testNow)
+	requireCode(t, err, errs.InvalidArgument)
+}
+
+// A period ending a moment from now is fine — that is how the period-end timer
+// is demonstrated without waiting a month.
+func TestResolvePeriodAcceptsAVeryShortPeriod(t *testing.T) {
+	t.Parallel()
+
+	end := testNow.Add(5 * time.Second)
+	_, resolvedEnd, err := ResolvePeriod(testNow, nil, &end)
+	if err != nil {
+		t.Fatalf("ResolvePeriod: %v", err)
+	}
+	if !resolvedEnd.Equal(end) {
+		t.Errorf("end = %s, want %s", resolvedEnd, end)
+	}
+}
+
+// The idempotency key is stored in workflow history and in the dedupe map, so
+// it is bounded like every other client-supplied string.
+func TestValidateLineItemRejectsUnusableIdempotencyKey(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]string{
+		"too long":       strings.Repeat("k", maxItemIDLen+1),
+		"with spaces":    "key with spaces",
+		"with newline":   "key\nkey",
+		"with separator": "key\x00key",
+	}
+
+	for name, id := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := ValidateLineItem(&AddLineItemParams{
+				ID:               id,
+				Description:      "API calls",
+				AmountMinorUnits: 1999,
+				Currency:         "USD",
+			}, money.USD, "generated-id")
+			requireCode(t, err, errs.InvalidArgument)
+		})
+	}
+}
+
+func TestValidateLineItemAcceptsCommonIdempotencyKeyShapes(t *testing.T) {
+	t.Parallel()
+
+	for _, id := range []string{
+		"1e0ae2b3-95c0-43c9-b590-ce9fa2202811", // uuid
+		"01ARZ3NDEKTSV4RRFFQ69G5FAV",           // ulid
+		"stripe:in_1P0abcXYZ",                  // upstream reference
+		"orders/2026-08/17",                    // path-like key
+	} {
+		item, err := ValidateLineItem(&AddLineItemParams{
+			ID:               id,
+			Description:      "API calls",
+			AmountMinorUnits: 1999,
+			Currency:         "USD",
+		}, money.USD, "generated-id")
+		if err != nil {
+			t.Errorf("ValidateLineItem with id %q: %v", id, err)
+			continue
+		}
+		if item.ID != id {
+			t.Errorf("id = %q, want %q", item.ID, id)
+		}
+	}
+}

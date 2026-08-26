@@ -16,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/operatorservice/v1"
@@ -33,6 +34,9 @@ import (
 // the Temporal server rather than by paging through every workflow. It is
 // registered best-effort at startup; see registerSearchAttributes.
 const CustomerIDSearchAttribute = "CustomerId"
+
+// searchAttributeTimeout bounds the best-effort registration at startup.
+const searchAttributeTimeout = 10 * time.Second
 
 var (
 	envName = encore.Meta().Environment.Name
@@ -109,7 +113,12 @@ func (s *Service) Shutdown(force context.Context) {
 // service can bill anyone. Refusing to start over it would be the wrong trade;
 // degrading the list endpoint to unfiltered listing is the right one.
 func registerSearchAttributes(c client.Client) bool {
-	ctx := context.Background()
+	// Bounded, because this runs synchronously inside initService: an
+	// unreachable or wedged Temporal frontend must degrade to the
+	// no-search-attribute path, not hang service startup forever.
+	ctx, cancel := context.WithTimeout(context.Background(), searchAttributeTimeout)
+	defer cancel()
+
 	_, err := c.OperatorService().AddSearchAttributes(ctx, &operatorservice.AddSearchAttributesRequest{
 		Namespace: cfg.TemporalNamespace(),
 		SearchAttributes: map[string]enums.IndexedValueType{

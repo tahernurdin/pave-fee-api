@@ -128,6 +128,13 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 	drainSignals(ctx, state, addCh, closeCh)
 
 	charge := collect(ctx, state)
+
+	// Items can also arrive *during* the charge, which can take several
+	// seconds and several retries. Drain again so those are rejected and
+	// logged too, rather than sitting unread on the channel and being
+	// discarded when the workflow completes.
+	drainSignals(ctx, state, addCh, closeCh)
+
 	state.Status = StatusClosed
 
 	logger.Info("bill closed",
