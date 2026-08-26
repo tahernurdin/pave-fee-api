@@ -1,6 +1,6 @@
 # 05 — REST API: 5 endpoints, validation, error mapping
 
-**Status:** ⬜ todo
+**Status:** ✅ done
 
 ## Goal
 
@@ -37,7 +37,25 @@ query — no business logic.
 - `billing/validate_test.go` — tests those functions directly, so the suite needs no Temporal server.
 - `billing/api.go` — endpoint bodies, thin.
 
+## What the end-to-end run caught
+
+Two things unit tests could not have:
+
+1. **A duplicate create returned 201, not 409.** `WorkflowIDReusePolicy: REJECT_DUPLICATE` was not
+   enough on its own. It governs a *closed* workflow with that id; a *running* one is governed by
+   `WorkflowIDConflictPolicy`. And neither matters until
+   `WorkflowExecutionErrorWhenAlreadyStarted: true` is set — it defaults to **false**, so
+   `ExecuteWorkflow` returns a handle to the existing run and the collision looks like a success.
+   All three are now set, and the duplicate returns 409 `already_exists`.
+2. `ParseBillID`'s error message leaked Go's reference-time layout (`2006-01`) to clients. It now
+   says `YYYY-MM`.
+
 ## Acceptance
 
-- [ ] `go test ./billing/` green with no Temporal server running.
-- [ ] `encore check` boots and every endpoint is registered.
+- [x] `encore test ./...` green. Note: plain `go test ./billing/` cannot work — `encore.Meta()` runs
+      at package init, so the Encore packages must be tested through `encore test`. The
+      `billing/workflow` and `billing/money` packages have no Encore import and do run under plain
+      `go test`.
+- [x] `encore check` boots; all five endpoints registered.
+- [x] Bill ids containing `::` route correctly through Encore's `:id` path parameter.
+- [x] The `encore:"httpstatus"` field with `json:"-"` sets the status and stays out of the body.
