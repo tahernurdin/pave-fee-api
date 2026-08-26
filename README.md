@@ -62,7 +62,7 @@ Restarting the API mid-period changes nothing, because the state was never in th
                   ┌──────────────────────────────────┴───────┐
                   │  Temporal server (dev: SQLite)           │
                   │                                          │
-                  │   workflow id = bill::{customer}::{YYYY-MM}
+                  │   workflow id = bill::{customer}::{CCY}::{YYYY-MM}
                   │   ├── signal  add-line-item              │
                   │   ├── signal  close-bill                 │
                   │   ├── query   get-bill                   │
@@ -155,27 +155,36 @@ Errors use Encore's [`errs`](https://encore.dev/docs/go/primitives/api-errors) p
 
 | Situation | Code | HTTP |
 |---|---|---|
-| Bill already exists for that customer and period | `already_exists` | 409 |
+| Bill already exists for that customer, currency and period | `already_exists` | 409 |
 | Line item on a closed bill | `aborted` | 409 |
 | Currency does not match the bill | `invalid_argument` | 400 |
 | Malformed bill id, bad currency, bad page size | `invalid_argument` | 400 |
 | Unknown bill | `not_found` | 404 |
 | Temporal unreachable | `unavailable` | 503 |
 
-**A bill's id is its Temporal workflow id**: `bill::{customer_id}::{YYYY-MM}`. That is what makes
-"one bill per customer per period" an invariant enforced by the Temporal server rather than a
-uniqueness check we have to remember to perform.
+**A bill's id is its Temporal workflow id**: `bill::{customer_id}::{currency}::{YYYY-MM}`. That is
+what makes "one bill per customer per currency per period" an invariant enforced by the Temporal
+server rather than a uniqueness check we have to remember to perform.
+
+Currency belongs in the id, not merely on the bill. A bill holds one currency, so a customer billed in
+both USD and GEL over one month needs two bills — and two bills need two ids. The list endpoint also
+reads customer, currency and period straight back out of the id, so a listing costs one visibility
+call and no per-bill lookups.
 
 ### `POST /bills`
 
 ```json
-{ "customer_id": "cust_42", "currency": "USD",
-  "period_start": "2026-08-01T00:00:00Z", "period_end": "2026-09-01T00:00:00Z" }
+{ "customer_id": "cust_42", "currency": "USD" }
 ```
 
-`period_start` and `period_end` are optional and default to the current UTC calendar month. Supplying
-only `period_end` keeps the default start — which is what makes the period-end timer demonstrable
-without waiting a month.
+The period is not a parameter: a bill covers the UTC calendar month it is created in, which is what
+lets the month be part of the bill id and what makes two of a customer's bills unable to overlap.
+
+Shortening a bill so the period-end timer can be watched firing is a property of the **environment**,
+not of the request — `MaxPeriodSeconds` in [`billing/config.cue`](billing/config.cue), 60 seconds
+locally and 0 (uncapped) everywhere else. That keeps this contract identical in every environment:
+there is no field that works in one and is refused in another. Closing a bill early in production is
+what `POST /bills/:id/close` is for.
 
 ### `POST /bills/:id/items`
 
@@ -196,7 +205,7 @@ Every response below is from a real run.
 
 ```bash
 API=http://localhost:4000
-BILL='bill::cust_42::2026-08'
+BILL='bill::cust_42::USD::2026-08'
 ```
 
 **Open a bill** → `201`
@@ -206,7 +215,7 @@ curl -X POST $API/bills -H 'Content-Type: application/json' \
   -d '{"customer_id":"cust_42","currency":"USD"}'
 ```
 ```json
-{"bill":{"id":"bill::cust_42::2026-08","customer_id":"cust_42","currency":"USD",
+{"bill":{"id":"bill::cust_42::USD::2026-08","customer_id":"cust_42","currency":"USD",
   "status":"open","period_start":"2026-08-01T00:00:00Z","period_end":"2026-09-01T00:00:00Z",
   "line_items":[],"total":{"minor_units":0,"display":"0.00","currency":"USD"}}}
 ```
@@ -214,7 +223,7 @@ curl -X POST $API/bills -H 'Content-Type: application/json' \
 **Open it again** → `409`
 
 ```json
-{"code":"already_exists","message":"a bill already exists for customer \"cust_42\" in period 2026-08"}
+{"code":"already_exists","message":"a USD bill already exists for customer \"cust_42\" in period 2026-08"}
 ```
 
 **Accrue fees** → `202` each
@@ -228,7 +237,7 @@ curl -X POST "$API/bills/$BILL/items" -H 'Content-Type: application/json' \
   -d '{"description":"Loyalty credit","amount_minor_units":-99,"currency":"USD"}'
 ```
 ```json
-{"bill_id":"bill::cust_42::2026-08","item_id":"1e0ae2b3-95c0-43c9-b590-ce9fa2202811"}
+{"bill_id":"bill::cust_42::USD::2026-08","item_id":"1e0ae2b3-95c0-43c9-b590-ce9fa2202811"}
 ```
 
 **A GEL fee on a USD bill** → `400`
@@ -273,7 +282,7 @@ Closing again returns the same invoice — it is idempotent.
 **Add another item** → `409`
 
 ```json
-{"code":"aborted","message":"bill \"bill::cust_42::2026-08\" is closed and can no longer accept line items"}
+{"code":"aborted","message":"bill \"bill::cust_42::USD::2026-08\" is closed and can no longer accept line items"}
 ```
 
 **List** → `200`
@@ -282,20 +291,21 @@ Closing again returns the same invoice — it is idempotent.
 curl "$API/bills?status=closed&customer_id=cust_42"
 ```
 ```json
-{"bills":[{"id":"bill::cust_42::2026-08","customer_id":"cust_42","period":"2026-08",
+{"bills":[{"id":"bill::cust_42::USD::2026-08","customer_id":"cust_42","currency":"USD","period":"2026-08",
   "status":"closed","started_at":"2026-08-26T02:26:36.390267Z","closed_at":"2026-08-26T02:27:00.919384Z"}]}
 ```
 
-**Watch a bill close itself.** Give it a period that ends in a few seconds and add nothing further:
+**Watch a bill close itself.** Locally `MaxPeriodSeconds` is 60, so any bill closes a minute after it
+is opened. Open one and add nothing further:
 
 ```bash
 curl -X POST $API/bills -H 'Content-Type: application/json' \
-  -d "{\"customer_id\":\"cust_demo\",\"currency\":\"GEL\",
-       \"period_end\":\"$(date -u -d '+15 seconds' +%Y-%m-%dT%H:%M:%SZ)\"}"
+  -d '{"customer_id":"cust_demo","currency":"GEL"}'
 ```
 
-Fifteen seconds later the bill reports `"status":"closed"` with `"close_reason":"period_end"`, with
-no further request from anyone. That is the durable timer.
+A minute later the bill reports `"status":"closed"` with `"close_reason":"period_end"`, with no further
+request from anyone. That is the durable timer. Lower `MaxPeriodSeconds` for a shorter wait, or set it
+to 0 to exercise a full calendar month locally.
 
 ## What is the correct type to store money?
 
@@ -349,6 +359,67 @@ caller is permitted; it conflicts with the resource's state. That is what 409 is
 
 ## Design decisions
 
+**A bill covers one UTC calendar month, 1st to 1st.** The challenge says "month"; it does not say
+*which* month convention, and the industry genuinely splits. Anniversary cycles dominate cards and
+subscriptions — a credit card statement closes on the 17th because cycles are staggered across the
+customer base, and Stripe bills subscriptions on an anniversary cycle unless you anchor them. Calendar
+month UTC dominates *usage-metered* billing: AWS and GCP both bill that way. This is a fees API
+accruing usage, so it follows the metered-billing convention, but the choice is a convention rather
+than a law.
+
+The cost of the choice is concrete. Supporting anniversary cycles means the period can no longer be
+derived from the bill id, because two customers' Augusts would start on different days — and the id is
+what makes uniqueness free (see below). You would key bills on a cycle number or an explicit period
+and enforce non-overlap some other way: a per-customer workflow owning bill creation, or Postgres
+`EXCLUDE USING gist (account_id WITH =, period WITH &&)`, which is the right tool but implies a
+database this design deliberately does not have.
+
+**The period is derived, never supplied.** `POST /bills` takes a customer and a currency; the period
+is the calendar month the request arrives in. An earlier draft accepted `period_start` and
+`period_end`, and both were mistakes worth naming, because they are the kind of mistake that looks
+like flexibility.
+
+`period_start` drove *nothing*. It set a field in the response and chose which month the id named, and
+that was all: it did not gate line items — nothing does, an item is accepted whenever the bill is open
+— and it changed neither the total nor the charge. What it did do was let two of a customer's bills
+overlap. An August bill running to December and a September bill have different ids, so nothing
+refused them, and both then covered September with no rule saying which a fee belonged to. Deriving
+the period from the clock makes overlap unrepresentable rather than merely checked.
+
+`period_end` lasted slightly longer, as a development-only field for shortening a bill enough to watch
+the timer fire. That was still wrong, for a reason worth stating: **a testing concern had been put in
+the domain contract.** It read like a billing field, sat beside `customer_id` and `currency`, appeared
+in every generated client, and answered 400 in production — so the API's shape depended on where it
+was deployed. Moving it to `MaxPeriodSeconds` in config puts it where it belongs, beside the Temporal
+address, and leaves one request contract for every environment.
+
+The cap can only pull a period's end *earlier*, never push it out. So the period is a subset of its
+month whatever the configuration says, non-overlap survives any misconfiguration, and `ResolvePeriod`
+has no failure mode left — it returns no error at all.
+
+**One bill per customer per month is an interpretation, not a stated requirement.** The challenge's
+numbered requirements say nothing about it; the paragraph beneath them does — *"For each of our
+customers, each month we will start a bill."* That describes how Pave operates. Making it an
+**enforced invariant**, where a second create is a 409, is this design's decision, and it is what buys
+idempotent creates for free from the workflow id.
+
+It also bills a *customer*, following the challenge's language. Real fees APIs usually bill an
+account, subscription or cost centre, so a customer with two products cannot hold two bills here.
+Nothing inspects the value, so renaming `customer_id` to an opaque `billing_account_id` would lift
+that limitation without touching the design.
+
+**The period-end timer is an addition, not a requirement.** The challenge closes bills by *signal* —
+*"before finally signalling that the end of the month has been reached"* — so the service never
+strictly needs to know when a period ends. The durable timer is added under the challenge's invitation
+to add requirements that make the API more complete, and it earns its place: a bill that closes itself
+with no external scheduler is the clearest demonstration of why Temporal is the right tool here, and it
+costs one `workflow.NewTimer` in a `Select`.
+
+Its cost is the `MaxPeriodSeconds` knob above. A timer whose only observable firing is a month away is
+a timer nobody will believe, so development environments cap the period. The rigorous proof is in the
+unit tests, where Temporal's test environment skips time and a month-long timer fires instantly —
+`TestBillWorkflow_TimerClosesBillAtPeriodEnd`. The knob is for the demo, not the evidence.
+
 **Signals, not the Update API.** The challenge asks for signals, and they are the right primitive
 here: an accrual is a fire-and-forget fact, and the API layer already validates against live state
 before sending one. Temporal's newer [Update](https://docs.temporal.io/encyclopedia/workflow-message-passing#sending-updates)
@@ -363,7 +434,12 @@ and closed workflows can still be queried by replay, so nothing is lost.
 **One currency per bill**, the Stripe-invoice model. A bill is created as USD or GEL and rejects items
 in the other. The alternative — a bill holding a per-currency balance, the Wise model — means "the
 total" is a vector rather than a number, and the challenge asks to "indicate total amount being
-charged", singular. A customer needing both gets two bills.
+charged", singular.
+
+A customer needing both gets two bills, and that only works because **currency is part of the bill
+id**. Keyed on customer and period alone, the second create would collide with the first and be
+refused, so "one currency per bill" would quietly become "one currency per customer per month" — a
+restriction nothing in the design calls for. The rule is a property of a bill, not of a customer.
 
 **Invoice finalisation and payment capture are separate facts.** If `ChargeBill` exhausts its retries,
 the workflow still completes with a correct, sealed invoice, marked `"charge":{"status":"failed"}`.

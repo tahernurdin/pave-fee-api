@@ -54,16 +54,24 @@ type Invoice struct {
 	Charge Charge `json:"charge"`
 }
 
-// CreateBillParams opens a bill.
+// CreateBillParams opens a bill for the current calendar month.
 //
-// PeriodStart and PeriodEnd are optional and default to the current UTC
-// calendar month. Supplying them explicitly is what makes the durable
-// period-end timer demonstrable without waiting for a real month to pass.
+// CustomerID, Currency and that month together identify the bill: a second
+// create for all three is a 409, while the same customer and month in another
+// currency is a separate bill. A bill holds one currency, so a customer billed
+// in both USD and GEL over one month has two.
+//
+// The period is not a parameter, in any environment. A bill covers the UTC
+// calendar month it is created in, which is what lets the month be part of the
+// bill id and what makes two of a customer's bills unable to overlap.
+//
+// Shortening a bill so the period-end timer can be watched is a property of the
+// environment, not of the request: see Config.MaxPeriodSeconds. Keeping it out
+// of here is what lets this contract be identical everywhere — no field that
+// works in one environment and is refused in another.
 type CreateBillParams struct {
-	CustomerID  string     `json:"customer_id"`
-	Currency    string     `json:"currency"`
-	PeriodStart *time.Time `json:"period_start,omitempty"`
-	PeriodEnd   *time.Time `json:"period_end,omitempty"`
+	CustomerID string `json:"customer_id"`
+	Currency   string `json:"currency"`
 }
 
 // CreateBillResponse is returned with 201 Created.
@@ -139,9 +147,14 @@ type ListBillsParams struct {
 // BillSummary is the list view of a bill. It comes from Temporal's visibility
 // index, which knows a workflow's identity, timing and status but not its
 // internal state — fetch a bill by id for its line items and total.
+//
+// Customer, currency and period are read back out of the bill id rather than
+// fetched, which is the payoff for putting all three in the id: a listing costs
+// one visibility call and no per-bill lookups.
 type BillSummary struct {
 	ID         string     `json:"id"`
 	CustomerID string     `json:"customer_id"`
+	Currency   string     `json:"currency"`
 	Period     string     `json:"period"`
 	Status     string     `json:"status"`
 	StartedAt  time.Time  `json:"started_at"`

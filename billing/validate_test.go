@@ -30,20 +30,38 @@ func requireCode(t *testing.T, err error, want errs.ErrCode) {
 func TestBillIDRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	id := BillID("cust_42", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	if id != "bill::cust_42::2026-01" {
-		t.Fatalf("BillID = %q, want %q", id, "bill::cust_42::2026-01")
+	id := BillID("cust_42", money.USD, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	if id != "bill::cust_42::USD::2026-01" {
+		t.Fatalf("BillID = %q, want %q", id, "bill::cust_42::USD::2026-01")
 	}
 
-	customerID, period, err := ParseBillID(id)
+	customerID, currency, period, err := ParseBillID(id)
 	if err != nil {
 		t.Fatalf("ParseBillID(%q): %v", id, err)
 	}
 	if customerID != "cust_42" {
 		t.Errorf("customer = %q, want %q", customerID, "cust_42")
 	}
+	if currency != money.USD {
+		t.Errorf("currency = %q, want %q", currency, money.USD)
+	}
 	if period != "2026-01" {
 		t.Errorf("period = %q, want %q", period, "2026-01")
+	}
+}
+
+// Currency is part of a bill's identity, so the same customer and month in two
+// currencies are two bills rather than a collision. This is what makes the
+// one-currency-per-bill rule livable for a customer who is billed in both.
+func TestBillIDSeparatesCurrencies(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	usd := BillID("cust_42", money.USD, start)
+	gel := BillID("cust_42", money.GEL, start)
+
+	if usd == gel {
+		t.Fatalf("BillID = %q for both USD and GEL; the second create would 409", usd)
 	}
 }
 
@@ -56,8 +74,8 @@ func TestBillIDUsesUTCPeriod(t *testing.T) {
 	tz := time.FixedZone("UTC+4", 4*60*60)
 	local := time.Date(2026, 2, 1, 0, 30, 0, 0, tz)
 
-	if got := BillID("cust_42", local); got != "bill::cust_42::2026-01" {
-		t.Errorf("BillID = %q, want the UTC month %q", got, "bill::cust_42::2026-01")
+	if got := BillID("cust_42", money.USD, local); got != "bill::cust_42::USD::2026-01" {
+		t.Errorf("BillID = %q, want the UTC month %q", got, "bill::cust_42::USD::2026-01")
 	}
 }
 
@@ -65,19 +83,23 @@ func TestParseBillIDRejectsMalformed(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]string{
-		"empty":               "",
-		"no prefix":           "cust_42::2026-01",
-		"wrong prefix":        "invoice::cust_42::2026-01",
-		"too few parts":       "bill::cust_42",
-		"too many parts":      "bill::cust_42::2026-01::extra",
-		"bad customer id":     "bill::cust 42::2026-01",
-		"bad period":          "bill::cust_42::January",
-		"period out of range": "bill::cust_42::2026-13",
+		"empty":                "",
+		"no prefix":            "cust_42::USD::2026-01",
+		"wrong prefix":         "invoice::cust_42::USD::2026-01",
+		"too few parts":        "bill::cust_42::USD",
+		"missing currency":     "bill::cust_42::2026-01",
+		"too many parts":       "bill::cust_42::USD::2026-01::extra",
+		"bad customer id":      "bill::cust 42::USD::2026-01",
+		"unsupported currency": "bill::cust_42::EUR::2026-01",
+		// Accepting both spellings would mean two workflow ids for one bill.
+		"lower-case currency": "bill::cust_42::usd::2026-01",
+		"bad period":          "bill::cust_42::USD::January",
+		"period out of range": "bill::cust_42::USD::2026-13",
 	}
 
 	for name, id := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, _, err := ParseBillID(id)
+			_, _, _, err := ParseBillID(id)
 			requireCode(t, err, errs.InvalidArgument)
 		})
 	}
@@ -98,67 +120,65 @@ func TestDefaultPeriodIsTheCurrentUTCMonth(t *testing.T) {
 func TestResolvePeriod(t *testing.T) {
 	t.Parallel()
 
-	marchStart := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
-	shortEnd := testNow.Add(30 * time.Second)
+	januaryStart := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	februaryStart := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 
-	tests := map[string]struct {
-		start, end   *time.Time
-		wantStart    time.Time
-		wantEnd      time.Time
-		wantErrCode  errs.ErrCode
-		expectingErr bool
-	}{
-		"neither supplied defaults to this month": {
-			wantStart: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-			wantEnd:   time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC),
-		},
-		"start only runs for a month": {
-			start:     &marchStart,
-			wantStart: marchStart,
-			wantEnd:   time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC),
-		},
-		"end only keeps the default start": {
-			end:       &shortEnd,
-			wantStart: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-			wantEnd:   shortEnd,
-		},
-		"both supplied are used as given": {
-			start:     &marchStart,
-			end:       ptr(marchStart.Add(72 * time.Hour)),
-			wantStart: marchStart,
-			wantEnd:   marchStart.Add(72 * time.Hour),
-		},
-		"inverted period is rejected": {
-			start:        &marchStart,
-			end:          ptr(marchStart.Add(-time.Hour)),
-			expectingErr: true,
-			wantErrCode:  errs.InvalidArgument,
-		},
-		"zero-length period is rejected": {
-			start:        &marchStart,
-			end:          &marchStart,
-			expectingErr: true,
-			wantErrCode:  errs.InvalidArgument,
-		},
+	t.Run("uncapped covers the whole month", func(t *testing.T) {
+		start, end := ResolvePeriod(testNow, 0)
+		if !start.Equal(januaryStart) || !end.Equal(februaryStart) {
+			t.Errorf("got %s -> %s, want %s -> %s", start, end, januaryStart, februaryStart)
+		}
+	})
+
+	t.Run("a cap brings the end forward from creation", func(t *testing.T) {
+		start, end := ResolvePeriod(testNow, time.Minute)
+		if !start.Equal(januaryStart) {
+			t.Errorf("start = %s, want the month start %s", start, januaryStart)
+		}
+		if want := testNow.Add(time.Minute); !end.Equal(want) {
+			t.Errorf("end = %s, want %s", end, want)
+		}
+	})
+
+	// However large the cap, the period cannot leave the month its id names —
+	// which is what keeps "one bill per id" and "no overlap" the same statement,
+	// with no validation to get wrong.
+	t.Run("a cap can never extend the period", func(t *testing.T) {
+		for _, cap := range []time.Duration{
+			30 * 24 * time.Hour,
+			365 * 24 * time.Hour,
+			1 << 62,
+		} {
+			start, end := ResolvePeriod(testNow, cap)
+			if !start.Equal(januaryStart) || !end.Equal(februaryStart) {
+				t.Errorf("cap %s: got %s -> %s, want the full month %s -> %s",
+					cap, start, end, januaryStart, februaryStart)
+			}
+		}
+	})
+
+	// A negative value is treated as no cap rather than as a period that has
+	// already ended, since it can only come from a misconfigured environment.
+	t.Run("a negative cap is ignored", func(t *testing.T) {
+		_, end := ResolvePeriod(testNow, -time.Hour)
+		if !end.Equal(februaryStart) {
+			t.Errorf("end = %s, want the month end %s", end, februaryStart)
+		}
+	})
+}
+
+// The month is computed by anchoring on its first day, because adding a month
+// to the date itself overflows: Go turns 31 January + 1 month into 3 March,
+// which would have given a January bill charge of all of February.
+func TestDefaultPeriodAnchorsOnTheFirstOfTheMonth(t *testing.T) {
+	t.Parallel()
+
+	start, end := DefaultPeriod(time.Date(2026, 1, 31, 23, 59, 59, 0, time.UTC))
+	if want := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC); !start.Equal(want) {
+		t.Errorf("start = %s, want %s", start, want)
 	}
-
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			start, end, err := ResolvePeriod(testNow, tt.start, tt.end)
-			if tt.expectingErr {
-				requireCode(t, err, tt.wantErrCode)
-				return
-			}
-			if err != nil {
-				t.Fatalf("ResolvePeriod: %v", err)
-			}
-			if !start.Equal(tt.wantStart) {
-				t.Errorf("start = %s, want %s", start, tt.wantStart)
-			}
-			if !end.Equal(tt.wantEnd) {
-				t.Errorf("end = %s, want %s", end, tt.wantEnd)
-			}
-		})
+	if want := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC); !end.Equal(want) {
+		t.Errorf("end = %s, want %s (not 3 March, which AddDate would give)", end, want)
 	}
 }
 
@@ -168,7 +188,7 @@ func TestParseCreateBill(t *testing.T) {
 	in, err := ParseCreateBill(&CreateBillParams{
 		CustomerID: "  cust_42  ",
 		Currency:   "usd",
-	}, testNow)
+	}, testNow, 0)
 	if err != nil {
 		t.Fatalf("ParseCreateBill: %v", err)
 	}
@@ -179,8 +199,8 @@ func TestParseCreateBill(t *testing.T) {
 	if in.Currency != money.USD {
 		t.Errorf("currency = %q, want %q (case-normalised)", in.Currency, money.USD)
 	}
-	if in.BillID != "bill::cust_42::2026-01" {
-		t.Errorf("bill_id = %q, want %q", in.BillID, "bill::cust_42::2026-01")
+	if in.BillID != "bill::cust_42::USD::2026-01" {
+		t.Errorf("bill_id = %q, want %q", in.BillID, "bill::cust_42::USD::2026-01")
 	}
 	if want := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC); !in.PeriodEnd.Equal(want) {
 		t.Errorf("period_end = %s, want the default %s", in.PeriodEnd, want)
@@ -200,12 +220,11 @@ func TestParseCreateBillRejectsBadInput(t *testing.T) {
 		"customer id too long": {CustomerID: strings.Repeat("a", 65), Currency: "USD"},
 		"missing currency":     {CustomerID: "cust_42"},
 		"unsupported currency": {CustomerID: "cust_42", Currency: "EUR"},
-		"inverted period":      {CustomerID: "cust_42", Currency: "USD", PeriodStart: ptr(testNow), PeriodEnd: ptr(testNow.Add(-time.Hour))},
 	}
 
 	for name, params := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, err := ParseCreateBill(params, testNow)
+			_, err := ParseCreateBill(params, testNow, 0)
 			requireCode(t, err, errs.InvalidArgument)
 		})
 	}
@@ -416,44 +435,6 @@ func TestPageTokenRoundTrip(t *testing.T) {
 		t.Error("malformed page_token should be rejected")
 	} else {
 		requireCode(t, err, errs.InvalidArgument)
-	}
-}
-
-func ptr[T any](v T) *T { return &v }
-
-// A period that is already over would be closed and charged by the workflow the
-// instant it started, so opening one is refused rather than answered with a 201
-// and a bill described as open.
-func TestResolvePeriodRejectsAnAlreadyElapsedPeriod(t *testing.T) {
-	t.Parallel()
-
-	lastYearStart := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
-	lastYearEnd := time.Date(2025, 2, 1, 0, 0, 0, 0, time.UTC)
-
-	_, _, err := ResolvePeriod(testNow, &lastYearStart, &lastYearEnd)
-	requireCode(t, err, errs.InvalidArgument)
-
-	_, err = ParseCreateBill(&CreateBillParams{
-		CustomerID:  "cust_42",
-		Currency:    "USD",
-		PeriodStart: &lastYearStart,
-		PeriodEnd:   &lastYearEnd,
-	}, testNow)
-	requireCode(t, err, errs.InvalidArgument)
-}
-
-// A period ending a moment from now is fine — that is how the period-end timer
-// is demonstrated without waiting a month.
-func TestResolvePeriodAcceptsAVeryShortPeriod(t *testing.T) {
-	t.Parallel()
-
-	end := testNow.Add(5 * time.Second)
-	_, resolvedEnd, err := ResolvePeriod(testNow, nil, &end)
-	if err != nil {
-		t.Fatalf("ResolvePeriod: %v", err)
-	}
-	if !resolvedEnd.Equal(end) {
-		t.Errorf("end = %s, want %s", resolvedEnd, end)
 	}
 }
 

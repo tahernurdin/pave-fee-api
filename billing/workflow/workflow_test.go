@@ -20,7 +20,7 @@ import (
 // month-long durable timer fires instantly.
 
 const (
-	testBillID     = "bill::cust_42::2026-01"
+	testBillID     = "bill::cust_42::USD::2026-01"
 	testCustomerID = "cust_42"
 )
 

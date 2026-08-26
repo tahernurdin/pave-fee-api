@@ -41,6 +41,10 @@ const searchAttributeTimeout = 10 * time.Second
 var (
 	envName = encore.Meta().Environment.Name
 
+	// maxPeriod caps how long a bill stays open, so the period-end timer can be
+	// watched firing locally. Zero in production: a bill runs to its month end.
+	maxPeriod = time.Duration(cfg.MaxPeriodSeconds()) * time.Second
+
 	// taskQueue is scoped to the environment so that environments sharing a
 	// Temporal cluster cannot poll each other's tasks. Locally this also keeps
 	// a worker started by `encore test` from stealing work from `encore run`.

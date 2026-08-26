@@ -18,3 +18,13 @@ TemporalNamespace: [
 	// be signalled by production, or vice versa.
 	#Meta.Environment.Name,
 ][0]
+
+MaxPeriodSeconds: [
+	// Local development: bills close a minute after they are opened, so the
+	// period-end timer can be watched firing instead of waiting for the 1st.
+	// Raise it (or set it to 0) to exercise a full month locally.
+	if #Meta.Environment.Cloud == "local" {60},
+
+	// Everywhere else a bill runs to the end of its calendar month.
+	0,
+][0]

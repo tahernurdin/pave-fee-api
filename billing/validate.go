@@ -14,9 +14,9 @@ import (
 // Bill identity.
 //
 // A bill's id is also its Temporal workflow id, which is what makes "one bill
-// per customer per period" an invariant enforced by the server rather than by a
-// unique index we remembered to add. Starting a second workflow with the same
-// id is refused by Temporal itself.
+// per customer per currency per period" an invariant enforced by the server
+// rather than by a unique index we remembered to add. Starting a second
+// workflow with the same id is refused by Temporal itself.
 const (
 	billIDPrefix    = "bill"
 	billIDSeparator = "::"
@@ -26,6 +26,14 @@ const (
 	// messages. Showing a client Go's reference-time layout would be noise.
 	periodHint = "YYYY-MM"
 )
+
+// billIDHint is the id's shape spelled out for error messages, built from the
+// same parts the id is built from so the two cannot drift.
+var billIDHint = strings.Join(
+	[]string{billIDPrefix, "customer", "currency", periodHint}, billIDSeparator)
+
+// currencyHint lists the billable currencies for error messages.
+var currencyHint = strings.Join([]string{string(money.USD), string(money.GEL)}, ", ")
 
 // customerIDPattern keeps customer ids free of the separator, so a bill id
 // parses back apart unambiguously, and free of anything that would need
@@ -66,77 +74,96 @@ const (
 	StatusFilterClosed StatusFilter = "closed"
 )
 
-// BillID builds the canonical bill (and workflow) id for a customer's period.
-func BillID(customerID string, periodStart time.Time) string {
+// BillID builds the canonical bill (and workflow) id for one customer, one
+// currency and one period.
+//
+// Currency is part of the id rather than merely a field on the bill. A bill
+// holds a single currency, so a customer billed in both USD and GEL in the same
+// month needs two bills — and two bills need two ids. Leaving currency out of
+// the id would make that second create collide with the first and be refused,
+// denying a bill the service is perfectly able to keep.
+func BillID(customerID string, currency money.Currency, periodStart time.Time) string {
 	return strings.Join([]string{
 		billIDPrefix,
 		customerID,
+		string(currency),
 		periodStart.UTC().Format(periodLayout),
 	}, billIDSeparator)
 }
 
-// ParseBillID splits a bill id back into its customer and period. The list
-// endpoint uses it to report a customer without a second lookup, and it
+// ParseBillID splits a bill id back into its customer, currency and period. The
+// list endpoint uses it to report all three without a second lookup, and it
 // doubles as validation of an id supplied in a URL path.
-func ParseBillID(billID string) (customerID, period string, err error) {
+func ParseBillID(billID string) (customerID string, currency money.Currency, period string, err error) {
 	parts := strings.Split(billID, billIDSeparator)
-	if len(parts) != 3 || parts[0] != billIDPrefix {
-		return "", "", errs.B().Code(errs.InvalidArgument).
-			Msgf("malformed bill id %q, want %s%scustomer%s%s",
-				billID, billIDPrefix, billIDSeparator, billIDSeparator, periodHint).Err()
+	if len(parts) != 4 || parts[0] != billIDPrefix {
+		return "", "", "", errs.B().Code(errs.InvalidArgument).
+			Msgf("malformed bill id %q, want %s", billID, billIDHint).Err()
 	}
 	if !customerIDPattern.MatchString(parts[1]) {
-		return "", "", errs.B().Code(errs.InvalidArgument).
+		return "", "", "", errs.B().Code(errs.InvalidArgument).
 			Msgf("malformed bill id %q: bad customer id", billID).Err()
 	}
-	if _, perr := time.Parse(periodLayout, parts[2]); perr != nil {
-		return "", "", errs.B().Code(errs.InvalidArgument).
+
+	// Parsed and then compared back, so only the canonical upper-case spelling
+	// is accepted. ParseCurrency alone would let "usd" through, and an id that
+	// has two spellings is an id that identifies two workflows — which is
+	// exactly the uniqueness this scheme exists to provide.
+	parsed, cerr := money.ParseCurrency(parts[2])
+	if cerr != nil || string(parsed) != parts[2] {
+		return "", "", "", errs.B().Code(errs.InvalidArgument).
+			Msgf("malformed bill id %q: currency must be one of %s", billID, currencyHint).Err()
+	}
+
+	if _, perr := time.Parse(periodLayout, parts[3]); perr != nil {
+		return "", "", "", errs.B().Code(errs.InvalidArgument).
 			Msgf("malformed bill id %q: period must be %s", billID, periodHint).Err()
 	}
-	return parts[1], parts[2], nil
+	return parts[1], parsed, parts[3], nil
+}
+
+// monthStart is the first instant of the UTC calendar month containing t.
+func monthStart(t time.Time) time.Time {
+	utc := t.UTC()
+	return time.Date(utc.Year(), utc.Month(), 1, 0, 0, 0, 0, time.UTC)
+}
+
+// monthEnd is the exclusive end of the UTC calendar month containing t: the
+// first instant of the month after it.
+//
+// It adds a month to the *first* of the month rather than to t itself, because
+// Go normalises an overflowing date and 31 January plus one month is 3 March,
+// not 28 February. Anchoring on the 1st makes that impossible.
+func monthEnd(t time.Time) time.Time {
+	return monthStart(t).AddDate(0, 1, 0)
 }
 
 // DefaultPeriod is the current UTC calendar month.
 func DefaultPeriod(now time.Time) (start, end time.Time) {
-	utc := now.UTC()
-	start = time.Date(utc.Year(), utc.Month(), 1, 0, 0, 0, 0, time.UTC)
-	return start, start.AddDate(0, 1, 0)
+	return monthStart(now), monthEnd(now)
 }
 
-// ResolvePeriod fills in whichever end of the billing period the client left
-// out. Supplying only a start means "one month from there"; supplying only an
-// end means "the current month up to there", which is what makes a short demo
-// period expressible without also having to state the start.
-func ResolvePeriod(now time.Time, start, end *time.Time) (time.Time, time.Time, error) {
-	defaultStart, defaultEnd := DefaultPeriod(now)
-
-	resolvedStart, resolvedEnd := defaultStart, defaultEnd
-	switch {
-	case start != nil && end != nil:
-		resolvedStart, resolvedEnd = start.UTC(), end.UTC()
-	case start != nil:
-		resolvedStart = start.UTC()
-		resolvedEnd = resolvedStart.AddDate(0, 1, 0)
-	case end != nil:
-		resolvedEnd = end.UTC()
+// ResolvePeriod returns the billing period for a bill created at now: the UTC
+// calendar month containing it, with its end brought forward when maxDuration
+// is non-zero.
+//
+// The period is never taken from the request. A bill covers the month it is
+// created in, which is what lets that month be part of the bill id.
+//
+// maxDuration is the configured cap (see Config.MaxPeriodSeconds) and exists so
+// the period-end timer can be watched firing in a development environment. It
+// can only pull the end earlier, never push it out, so the period stays inside
+// its month no matter what it is set to — which is why this function cannot
+// fail and returns no error.
+func ResolvePeriod(now time.Time, maxDuration time.Duration) (start, end time.Time) {
+	start, end = DefaultPeriod(now)
+	if maxDuration <= 0 {
+		return start, end
 	}
-
-	if !resolvedEnd.After(resolvedStart) {
-		return time.Time{}, time.Time{}, errs.B().Code(errs.InvalidArgument).
-			Msgf("period_end (%s) must be after period_start (%s)",
-				resolvedEnd.Format(time.RFC3339), resolvedStart.Format(time.RFC3339)).Err()
+	if capped := now.UTC().Add(maxDuration); capped.Before(end) {
+		end = capped
 	}
-
-	// A period that is already over would be closed and charged by the workflow
-	// the instant it started, so the caller would be handed a 201 and a bill
-	// reported as open that is neither. Refuse it instead of lying about it.
-	if !resolvedEnd.After(now.UTC()) {
-		return time.Time{}, time.Time{}, errs.B().Code(errs.InvalidArgument).
-			Msgf("period_end (%s) has already passed; cannot open a bill for a period that is over",
-				resolvedEnd.Format(time.RFC3339)).Err()
-	}
-
-	return resolvedStart, resolvedEnd, nil
+	return start, end
 }
 
 // ParseCreateBill turns a create request into the workflow input, or into the
@@ -144,10 +171,14 @@ func ResolvePeriod(now time.Time, start, end *time.Time) (time.Time, time.Time, 
 // caller gets the trimmed customer id, the typed currency and the resolved
 // period back, so there is no second pass that could disagree with this one.
 //
+// The period is derived from now and the configured cap, never taken from the
+// request. A bill covers the calendar month it is created in, which is what
+// lets its month serve as part of the bill id.
+//
 // It is a free function, and deliberately not a method: the service struct
 // dials Temporal when Encore initialises it, so keeping validation off it is
 // what lets these rules be unit tested without a running Temporal server.
-func ParseCreateBill(params *CreateBillParams, now time.Time) (workflow.BillInput, error) {
+func ParseCreateBill(params *CreateBillParams, now time.Time, maxPeriod time.Duration) (workflow.BillInput, error) {
 	if params == nil {
 		return workflow.BillInput{}, errs.B().Code(errs.InvalidArgument).Msg("missing request body").Err()
 	}
@@ -161,16 +192,13 @@ func ParseCreateBill(params *CreateBillParams, now time.Time) (workflow.BillInpu
 	currency, err := money.ParseCurrency(params.Currency)
 	if err != nil {
 		return workflow.BillInput{}, errs.B().Code(errs.InvalidArgument).
-			Msgf("currency must be one of USD, GEL; got %q", params.Currency).Err()
+			Msgf("currency must be one of %s; got %q", currencyHint, params.Currency).Err()
 	}
 
-	start, end, err := ResolvePeriod(now, params.PeriodStart, params.PeriodEnd)
-	if err != nil {
-		return workflow.BillInput{}, err
-	}
+	start, end := ResolvePeriod(now, maxPeriod)
 
 	return workflow.BillInput{
-		BillID:      BillID(customerID, start),
+		BillID:      BillID(customerID, currency, start),
 		CustomerID:  customerID,
 		Currency:    currency,
 		PeriodStart: start,
@@ -208,7 +236,7 @@ func parseLineItemFields(params *AddLineItemParams) (lineItemFields, error) {
 	currency, err := money.ParseCurrency(params.Currency)
 	if err != nil {
 		return lineItemFields{}, errs.B().Code(errs.InvalidArgument).
-			Msgf("currency must be one of USD, GEL; got %q", params.Currency).Err()
+			Msgf("currency must be one of %s; got %q", currencyHint, params.Currency).Err()
 	}
 
 	amount, err := money.New(params.AmountMinorUnits, currency)

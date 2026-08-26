@@ -25,17 +25,22 @@ import (
 // CreateBill opens a bill for a customer's billing period.
 //
 // The bill's id doubles as its Temporal workflow id, so "one bill per customer
-// per period" is enforced by the Temporal server rather than by a uniqueness
-// check we have to remember to perform. A second create for the same period is
-// refused with 409 rather than quietly reopening a period that may already have
-// been charged.
+// per currency per period" is enforced by the Temporal server rather than by a
+// uniqueness check we have to remember to perform. A second create for the same
+// three is refused with 409 rather than quietly reopening a period that may
+// already have been charged.
 //
-// period_start and period_end are optional and default to the current UTC
-// calendar month.
+// Currency is part of that identity, which is what lets a customer be billed in
+// USD and GEL over the same month: two bills, each with one currency and one
+// unambiguous total, rather than one bill whose total is a vector.
+//
+// The period is not a parameter: a bill covers the UTC calendar month it is
+// created in. Development environments can cap it via Config.MaxPeriodSeconds
+// so the period-end timer can be watched firing.
 //
 //encore:api public method=POST path=/bills
 func (s *Service) CreateBill(ctx context.Context, params *CreateBillParams) (*CreateBillResponse, error) {
-	in, err := ParseCreateBill(params, time.Now())
+	in, err := ParseCreateBill(params, time.Now(), maxPeriod)
 	if err != nil {
 		return nil, err
 	}
@@ -71,9 +76,9 @@ func (s *Service) CreateBill(ctx context.Context, params *CreateBillParams) (*Cr
 		var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
 		if errors.As(err, &alreadyStarted) {
 			return nil, errs.B().Code(errs.AlreadyExists).
-				Meta("bill_id", in.BillID).
-				Msgf("a bill already exists for customer %q in period %s",
-					in.CustomerID, in.PeriodStart.Format(periodLayout)).Err()
+				Meta("bill_id", in.BillID, "currency", string(in.Currency)).
+				Msgf("a %s bill already exists for customer %q in period %s",
+					in.Currency, in.CustomerID, in.PeriodStart.Format(periodLayout)).Err()
 		}
 		return nil, temporalError(err, in.BillID)
 	}
@@ -106,7 +111,7 @@ func (s *Service) CreateBill(ctx context.Context, params *CreateBillParams) (*Cr
 //
 //encore:api public method=GET path=/bills/:id
 func (s *Service) GetBill(ctx context.Context, id string) (*GetBillResponse, error) {
-	if _, _, err := ParseBillID(id); err != nil {
+	if _, _, _, err := ParseBillID(id); err != nil {
 		return nil, err
 	}
 
@@ -154,7 +159,7 @@ func (s *Service) GetBill(ctx context.Context, id string) (*GetBillResponse, err
 //
 //encore:api public method=POST path=/bills/:id/items
 func (s *Service) AddLineItem(ctx context.Context, id string, params *AddLineItemParams) (*AddLineItemResponse, error) {
-	if _, _, err := ParseBillID(id); err != nil {
+	if _, _, _, err := ParseBillID(id); err != nil {
 		return nil, err
 	}
 
@@ -204,7 +209,7 @@ func (s *Service) AddLineItem(ctx context.Context, id string, params *AddLineIte
 //
 //encore:api public method=POST path=/bills/:id/close
 func (s *Service) CloseBill(ctx context.Context, id string) (*CloseBillResponse, error) {
-	if _, _, err := ParseBillID(id); err != nil {
+	if _, _, _, err := ParseBillID(id); err != nil {
 		return nil, err
 	}
 
@@ -417,7 +422,7 @@ func toCharge(result workflow.ChargeResult) Charge {
 // for anything that is not one of our bills.
 func toBillSummary(execution *workflowpb.WorkflowExecutionInfo) (BillSummary, bool) {
 	id := execution.GetExecution().GetWorkflowId()
-	customerID, period, err := ParseBillID(id)
+	customerID, currency, period, err := ParseBillID(id)
 	if err != nil {
 		// Should not happen given the WorkflowType filter, but skipping one row
 		// beats failing the whole listing.
@@ -427,6 +432,7 @@ func toBillSummary(execution *workflowpb.WorkflowExecutionInfo) (BillSummary, bo
 	summary := BillSummary{
 		ID:         id,
 		CustomerID: customerID,
+		Currency:   string(currency),
 		Period:     period,
 		Status:     summaryStatus(execution.GetStatus()),
 		StartedAt:  execution.GetStartTime().AsTime(),

@@ -28,7 +28,9 @@ the challenge raises explicitly).
 
 - **Go**, Encore Go + Temporal Go SDK — the stack the challenge's hint doc uses.
 - **One currency per bill** (Stripe-invoice model). A bill is created as `GEL` or `USD`; a line item
-  in another currency is rejected. One unambiguous total at close, no implicit FX.
+  in another currency is rejected. One unambiguous total at close, no implicit FX. Currency is part of
+  the bill id, so a customer billed in both currencies over one month holds two bills rather than
+  being refused the second.
 - **Temporal-only state.** Query handlers + the visibility API serve reads. No SQL read model, no
   dual writes, no consistency problem to solve.
 - **Temporalite is archived** → use its official successor, the Temporal CLI dev server
@@ -106,7 +108,7 @@ Imports are `encore.app/billing/money` and `encore.app/billing/workflow` (module
 
 ## Workflow design
 
-- **Workflow ID** `bill::{customer_id}::{YYYY-MM}` — free idempotency, one bill per customer per
+- **Workflow ID** `bill::{customer_id}::{currency}::{YYYY-MM}` — free idempotency, one bill per customer per currency per
   period. Reuse policy `REJECT_DUPLICATE` so a closed month cannot be silently reopened; a duplicate
   create returns 409.
 - **Signals** (the challenge requires signals; README notes the Update API as the road not taken):

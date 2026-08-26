@@ -11,7 +11,7 @@ query — no business logic.
 
 | Endpoint | Semantics | Success | Failure |
 |---|---|---|---|
-| `POST /bills` | Start workflow, ID `bill::{customer}::{YYYY-MM}`, reuse policy `REJECT_DUPLICATE` | **201** | `WorkflowExecutionAlreadyStarted` → `errs.AlreadyExists` (409) |
+| `POST /bills` | Start workflow, ID `bill::{customer}::{currency}::{YYYY-MM}`, reuse policy `REJECT_DUPLICATE` | **201** | `WorkflowExecutionAlreadyStarted` → `errs.AlreadyExists` (409) |
 | `GET /bills/:id` | Open → `get-bill` query; closed → workflow result | 200 | unknown → `errs.NotFound` (404) |
 | `POST /bills/:id/items` | Validate against live state, generate item ID if absent, signal | **202** | closed → `errs.Aborted` (409); wrong currency → `errs.InvalidArgument` (400) |
 | `POST /bills/:id/close` | Signal close, block on `we.Get` for the invoice. Idempotent: an already-completed workflow just returns its stored result | 200 | unknown → 404 |

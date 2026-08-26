@@ -14,6 +14,21 @@ type Config struct {
 	TemporalHostPort config.String
 	// TemporalNamespace is the namespace bills are created in.
 	TemporalNamespace config.String
+
+	// MaxPeriodSeconds caps how long a bill stays open, counted from the moment
+	// it is created. Zero — the production value — means uncapped: a bill runs
+	// to the end of its calendar month.
+	//
+	// It exists because a durable timer whose only observable firing is weeks
+	// away is a timer nobody can demonstrate. Lowering it locally makes the
+	// period-end close happen in seconds, so the behaviour can be watched
+	// rather than taken on trust.
+	//
+	// It only ever brings the period's end forward; the start stays the first
+	// instant of the month. That is what keeps the bill id honest, since the id
+	// names the month the period starts in, and keeps two of a customer's bills
+	// unable to overlap.
+	MaxPeriodSeconds config.Int
 }
 
 var cfg = config.Load[*Config]()

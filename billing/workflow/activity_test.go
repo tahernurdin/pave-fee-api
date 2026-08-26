@@ -42,7 +42,10 @@ func TestChargeBill(t *testing.T) {
 		ItemCount:  3,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "ch_bill_cust_42_2026-01", receipt.Reference)
+	// The reference carries the currency because the bill id does, so the USD
+	// and GEL bills a customer may hold for the same month cannot collide on
+	// one payment reference.
+	require.Equal(t, "ch_bill_cust_42_USD_2026-01", receipt.Reference)
 }
 
 // Activities run at-least-once: a worker can crash after the charge lands but
