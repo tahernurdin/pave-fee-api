@@ -8,7 +8,7 @@ verifiable; work through them top to bottom.
 | 01 | [Clear the scaffold, add dependencies](01-scaffold.md) | ✅ done |
 | 02 | [`billing/money` — exact money type](02-money.md) | ✅ done |
 | 03 | [`billing/workflow` — BillWorkflow, signals, timer, activity](03-workflow.md) | ✅ done |
-| 04 | [Service wiring — Temporal client, worker, config](04-service.md) | ⬜ todo |
+| 04 | [Service wiring — Temporal client, worker, config](04-service.md) | ✅ done |
 | 05 | [REST API — 5 endpoints, validation, error mapping](05-api.md) | ⬜ todo |
 | 06 | [README](06-readme.md) | ⬜ todo |
 | 07 | [End-to-end verification and code review](07-verify.md) | ⬜ todo |

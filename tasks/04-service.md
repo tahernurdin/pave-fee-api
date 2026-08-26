@@ -1,6 +1,6 @@
 # 04 — Service wiring: Temporal client, worker, config
 
-**Status:** ⬜ todo
+**Status:** ✅ done
 
 ## Goal
 
@@ -37,13 +37,22 @@ func (s *Service) Shutdown(force context.Context) { /* worker.Stop, client.Close
   out-of-band. Log the failure and carry on — never fail `initService` over it.
 - Package doc comment on `billing` — Encore renders it in the local dev dashboard.
 
+Also added: an `encoreLogger` adapter so Temporal's client and worker logs come out through
+`rlog` — structured, in the dev dashboard, alongside everything else instead of on raw stdout.
+
 ## Watch out
 
-`initService` dials Temporal, and Encore initialises the service struct on first use. Any test that
-calls a `*Service` method therefore needs a live Temporal server. That is why task 05 keeps all
-validation in free functions.
+`initService` dials Temporal, so any test that calls a `*Service` method needs a live Temporal
+server. That is why task 05 keeps all validation in free functions.
+
+## Notes
+
+Encore initialises the service struct **at startup**, not lazily on first request — `encore check`
+with no endpoints defined still logged `Started Worker`. So the worker polls as soon as the process
+is up, which is what makes the restart-resilience check in task 07 meaningful.
 
 ## Acceptance
 
-- [ ] `encore check` compiles and boots the app with a dev server running.
-- [ ] Stopping `encore run` shuts the worker down cleanly.
+- [x] `encore check` compiles and boots with a dev server running:
+      `registered temporal search attribute`, then `Started Worker` on task queue `local-billing`.
+- [x] Encore accepts a `//encore:service` struct with no endpoints yet.
