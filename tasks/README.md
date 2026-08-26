@@ -11,7 +11,7 @@ verifiable; work through them top to bottom.
 | 04 | [Service wiring — Temporal client, worker, config](04-service.md) | ✅ done |
 | 05 | [REST API — 5 endpoints, validation, error mapping](05-api.md) | ✅ done |
 | 06 | [README](06-readme.md) | ✅ done |
-| 07 | [End-to-end verification and code review](07-verify.md) | ⬜ todo |
+| 07 | [End-to-end verification and code review](07-verify.md) | 🔶 verification done, code review pending |
 
 **Rule for every task:** `go vet ./...` clean, `encore test ./...` green, and a commit at the end.
 
