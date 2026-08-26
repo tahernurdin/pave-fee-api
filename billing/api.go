@@ -250,9 +250,13 @@ func (s *Service) CloseBill(ctx context.Context, id string) (*CloseBillResponse,
 // state, so a summary carries no line items or total — fetch a bill by id for
 // those.
 //
+// A listing can be narrowed by status, by customer and by period: from=2026-01
+// with to=2026-06 is the first half of that year, from equal to to is a single
+// month, and either bound stands on its own.
+//
 //encore:api public method=GET path=/bills
 func (s *Service) ListBills(ctx context.Context, params *ListBillsParams) (*ListBillsResponse, error) {
-	status, customerID, pageSize, err := ParseListParams(params)
+	q, err := ParseListParams(params)
 	if err != nil {
 		return nil, err
 	}
@@ -266,21 +270,22 @@ func (s *Service) ListBills(ctx context.Context, params *ListBillsParams) (*List
 	// successfully; otherwise fall back to filtering the page here.
 	serverSideCustomerID := ""
 	if s.searchAttributes {
-		serverSideCustomerID = customerID
+		serverSideCustomerID = q.CustomerID
 	}
 
-	// When the customer filter runs here rather than at the server, a whole
-	// Temporal page can be filtered away to nothing. Returning that as an empty
-	// page with a continuation token would make the caller drive the paging
-	// loop, so keep fetching until the page has something in it — bounded, so
-	// one request can never turn into an unbounded scan of the archive.
-	bills := make([]BillSummary, 0, pageSize)
+	// The filters that run here rather than at the server — the customer, when
+	// the search attribute is missing, and the period, always — can empty a
+	// whole Temporal page. Returning that as an empty page with a continuation
+	// token would make the caller drive the paging loop, so keep fetching until
+	// the page has something in it — bounded, so one request can never turn
+	// into an unbounded scan of the archive.
+	bills := make([]BillSummary, 0, q.PageSize)
 	nextToken := token
 
 	for range maxListFetches {
 		resp, err := s.client.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
-			Query:         visibilityQuery(status, serverSideCustomerID),
-			PageSize:      int32(pageSize),
+			Query:         visibilityQuery(q.Status, serverSideCustomerID, q.Months),
+			PageSize:      int32(q.PageSize),
 			NextPageToken: nextToken,
 		})
 		if err != nil {
@@ -292,14 +297,19 @@ func (s *Service) ListBills(ctx context.Context, params *ListBillsParams) (*List
 			switch {
 			case !ok:
 				continue
-			case serverSideCustomerID == "" && customerID != "" && summary.CustomerID != customerID:
+			case serverSideCustomerID == "" && q.CustomerID != "" && summary.CustomerID != q.CustomerID:
+				continue
+			case !q.Months.Contains(summary.Period):
+				// The server was asked for a slightly wider StartTime window
+				// than the range; this is the exact answer, by the period the
+				// bill carries in its own id.
 				continue
 			}
 			bills = append(bills, summary)
 		}
 
 		nextToken = resp.GetNextPageToken()
-		if len(bills) >= pageSize || len(nextToken) == 0 {
+		if len(bills) >= q.PageSize || len(nextToken) == 0 {
 			break
 		}
 	}

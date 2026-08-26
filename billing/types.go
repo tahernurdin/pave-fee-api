@@ -138,6 +138,10 @@ type ListBillsParams struct {
 	Status string `query:"status"`
 	// CustomerID restricts the list to one customer.
 	CustomerID string `query:"customer_id"`
+	// From and To bound the bills' periods as YYYY-MM. Both are inclusive and
+	// either may be given on its own.
+	From string `query:"from"`
+	To   string `query:"to"`
 	// PageSize defaults to defaultPageSize and is capped at maxPageSize.
 	PageSize int `query:"page_size"`
 	// PageToken continues a previous page, taken from NextPageToken.

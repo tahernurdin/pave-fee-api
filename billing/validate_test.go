@@ -355,28 +355,103 @@ func TestParseStatusFilter(t *testing.T) {
 func TestParseListParams(t *testing.T) {
 	t.Parallel()
 
-	status, customerID, pageSize, err := ParseListParams(&ListBillsParams{})
+	q, err := ParseListParams(&ListBillsParams{})
 	if err != nil {
 		t.Fatalf("ParseListParams: %v", err)
 	}
-	if status != StatusFilterAll || customerID != "" {
-		t.Errorf("got status=%q customer=%q, want both empty", status, customerID)
+	if q.Status != StatusFilterAll || q.CustomerID != "" {
+		t.Errorf("got status=%q customer=%q, want both empty", q.Status, q.CustomerID)
 	}
-	if pageSize != defaultPageSize {
-		t.Errorf("page_size = %d, want the default %d", pageSize, defaultPageSize)
+	if !q.Months.Contains("1999-12") || !q.Months.Contains("2099-01") {
+		t.Error("an unfiltered listing should contain every period")
 	}
-
-	if _, _, _, err := ParseListParams(&ListBillsParams{PageSize: maxPageSize + 1}); err == nil {
-		t.Error("page_size above the cap should be rejected")
-	} else {
-		requireCode(t, err, errs.InvalidArgument)
+	if q.PageSize != defaultPageSize {
+		t.Errorf("page_size = %d, want the default %d", q.PageSize, defaultPageSize)
 	}
 
-	if _, _, _, err := ParseListParams(&ListBillsParams{CustomerID: "cust 42"}); err == nil {
-		t.Error("malformed customer_id should be rejected")
-	} else {
-		requireCode(t, err, errs.InvalidArgument)
+	q, err = ParseListParams(&ListBillsParams{From: " 2026-01 ", To: "2026-06"})
+	if err != nil {
+		t.Fatalf("ParseListParams: %v", err)
 	}
+	if q.Months.From != "2026-01" || q.Months.To != "2026-06" {
+		t.Errorf("months = %q..%q, want 2026-01..2026-06", q.Months.From, q.Months.To)
+	}
+
+	rejected := map[string]*ListBillsParams{
+		"page_size above the cap":   {PageSize: maxPageSize + 1},
+		"malformed customer_id":     {CustomerID: "cust 42"},
+		"a from with no month":      {From: "2026"},
+		"a to with month 13":        {To: "2026-13"},
+		"a range running backwards": {From: "2026-06", To: "2026-01"},
+	}
+	for name, params := range rejected {
+		if _, err := ParseListParams(params); err == nil {
+			t.Errorf("%s should be rejected", name)
+		} else {
+			requireCode(t, err, errs.InvalidArgument)
+		}
+	}
+}
+
+func TestParseMonthRange(t *testing.T) {
+	t.Parallel()
+
+	r := monthRange(t, "2026-02", "2026-04")
+
+	if want := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC); !r.Start.Equal(want) {
+		t.Errorf("Start = %s, want %s", r.Start, want)
+	}
+	// April is inclusive, so the window ends where May begins.
+	if want := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC); !r.End.Equal(want) {
+		t.Errorf("End = %s, want %s", r.End, want)
+	}
+
+	contains := map[string]bool{
+		"2026-01": false,
+		"2026-02": true,
+		"2026-03": true,
+		"2026-04": true,
+		"2026-05": false,
+	}
+	for period, want := range contains {
+		if got := r.Contains(period); got != want {
+			t.Errorf("Contains(%q) = %v, want %v", period, got, want)
+		}
+	}
+
+	// One month: from and to the same, and December must not be read as the
+	// start of a range that runs into the next year.
+	if one := monthRange(t, "2026-12", "2026-12"); !one.Contains("2026-12") ||
+		one.Contains("2026-11") || one.Contains("2027-01") {
+		t.Error("from == to should hold exactly that month")
+	}
+
+	// Either bound stands alone, and the missing one stays unbounded.
+	from := monthRange(t, "2026-03", "")
+	if !from.End.IsZero() {
+		t.Errorf("End = %s, want the zero time for an open upper bound", from.End)
+	}
+	if from.Contains("2026-02") || !from.Contains("2026-03") || !from.Contains("2999-01") {
+		t.Error("from alone should be unbounded above")
+	}
+
+	to := monthRange(t, "", "2026-03")
+	if !to.Start.IsZero() {
+		t.Errorf("Start = %s, want the zero time for an open lower bound", to.Start)
+	}
+	if !to.Contains("1999-01") || !to.Contains("2026-03") || to.Contains("2026-04") {
+		t.Error("to alone should be unbounded below")
+	}
+}
+
+// monthRange parses a range that the test expects to be valid.
+func monthRange(t *testing.T, from, to string) MonthRange {
+	t.Helper()
+	r, err := ParseMonthRange(from, to)
+	if err != nil {
+		t.Fatalf("ParseMonthRange(%q, %q): %v", from, to, err)
+	}
+	return r
 }
 
 func TestVisibilityQuery(t *testing.T) {
@@ -385,6 +460,7 @@ func TestVisibilityQuery(t *testing.T) {
 	tests := map[string]struct {
 		status     StatusFilter
 		customerID string
+		months     MonthRange
 		want       string
 	}{
 		"all bills": {
@@ -404,11 +480,30 @@ func TestVisibilityQuery(t *testing.T) {
 			customerID: "cust_42",
 			want:       `WorkflowType = "BillWorkflow" AND ExecutionStatus = 'Running' AND CustomerId = "cust_42"`,
 		},
+		// The StartTime bounds are the month window widened by
+		// listStartTimeSlack at each end; ListBills trims the result back to
+		// the exact months.
+		"one month": {
+			months: monthRange(t, "2026-08", "2026-08"),
+			want: `WorkflowType = "BillWorkflow"` +
+				` AND StartTime >= "2026-07-31T23:00:00Z" AND StartTime < "2026-09-01T01:00:00Z"`,
+		},
+		"a closed half-year for one customer": {
+			status:     StatusFilterClosed,
+			customerID: "cust_42",
+			months:     monthRange(t, "2026-01", "2026-06"),
+			want: `WorkflowType = "BillWorkflow" AND ExecutionStatus = 'Completed' AND CustomerId = "cust_42"` +
+				` AND StartTime >= "2025-12-31T23:00:00Z" AND StartTime < "2026-07-01T01:00:00Z"`,
+		},
+		"everything since a month": {
+			months: monthRange(t, "2026-03", ""),
+			want:   `WorkflowType = "BillWorkflow" AND StartTime >= "2026-02-28T23:00:00Z"`,
+		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			if got := visibilityQuery(tt.status, tt.customerID); got != tt.want {
+			if got := visibilityQuery(tt.status, tt.customerID, tt.months); got != tt.want {
 				t.Errorf("visibilityQuery = %q, want %q", got, tt.want)
 			}
 		})

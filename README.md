@@ -158,7 +158,7 @@ Errors use Encore's [`errs`](https://encore.dev/docs/go/primitives/api-errors) p
 | Bill already exists for that customer, currency and period | `already_exists` | 409 |
 | Line item on a closed bill | `aborted` | 409 |
 | Currency does not match the bill | `invalid_argument` | 400 |
-| Malformed bill id, bad currency, bad page size | `invalid_argument` | 400 |
+| Malformed bill id, bad currency, bad page size or period range | `invalid_argument` | 400 |
 | Unknown bill | `not_found` | 404 |
 | Temporal unreachable | `unavailable` | 503 |
 
@@ -294,6 +294,11 @@ curl "$API/bills?status=closed&customer_id=cust_42"
 {"bills":[{"id":"bill::cust_42::USD::2026-08","customer_id":"cust_42","currency":"USD","period":"2026-08",
   "status":"closed","started_at":"2026-08-26T02:26:36.390267Z","closed_at":"2026-08-26T02:27:00.919384Z"}]}
 ```
+
+A listing is filtered by `status`, by `customer_id` and by period: `from` and `to` are inclusive
+`YYYY-MM` bounds, so `?from=2026-01&to=2026-06` is the first half of that year and
+`?from=2026-08&to=2026-08` is a single month. Either bound stands on its own. Bills come back newest
+first, `page_size` at a time, and `next_page_token` continues the listing.
 
 **Watch a bill close itself.** Locally `MaxPeriodSeconds` is 60, so any bill closes a minute after it
 is opened. Open one and add nothing further:
@@ -508,10 +513,12 @@ Encore and run under plain `go test` too.
   server-side and silently omit those older bills. Backfilling attributes onto existing executions is
   out of scope here; in production the attribute would be provisioned with the namespace rather than
   at application startup.
-- **`page_size` is approximate when filtering client-side.** With no search attribute the customer
-  filter runs in the API, so the endpoint walks up to ten Temporal pages to fill a page rather than
-  returning an empty one with a continuation token. A response can therefore hold slightly more than
-  `page_size` bills.
+- **`page_size` is approximate when filtering client-side.** The period range is always trimmed in
+  the API — the server is asked for a slightly wider `StartTime` window than the range, since a bill's
+  period comes from this service's clock and its `StartTime` from Temporal's — and with no search
+  attribute the customer filter runs there too. So the endpoint walks up to ten Temporal pages to fill
+  a page rather than returning an empty one with a continuation token, and a response can hold
+  slightly more than `page_size` bills.
 - **No authentication.** The endpoints are `public`. A real deployment would add an
   [auth handler](https://encore.dev/docs/go/develop/auth) and scope bills to the caller.
 
