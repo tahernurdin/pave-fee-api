@@ -404,6 +404,13 @@ item.
 **`POST /bills/:id/close` is idempotent.** Closing an already-closed bill is the same request arriving
 twice, not an error. It returns the invoice produced the first time.
 
+**And it blocks on collection, deliberately.** The endpoint signals the workflow and then waits on its
+result, which is what lets the invoice be returned inline with no polling and no eventually-consistent
+read — the clearest payoff of modelling the bill as a workflow. The cost is that the request is held
+for as long as collecting the money takes, and that cost is real: see
+[Known limitations](#known-limitations) for the numbers and for why a caller who gives up loses
+nothing.
+
 **Encore specifics.** Typed Encore endpoints return 200 unless a response field carries the
 `encore:"httpstatus"` tag, so 201 and 202 are explicit. And Encore's `errs` code table has **no 422** —
 `InvalidArgument`, `FailedPrecondition` and `OutOfRange` all map to 400 — so a currency mismatch is
@@ -667,10 +674,32 @@ Encore and run under plain `go test` too.
   [Evolving the workflow](#evolving-the-workflow).
 - **The worker runs in the Encore process.** It polls only while the service is up. Workflows are
   unaffected — their state is on the Temporal server — but nothing progresses while the API is down.
-- **A database outage at close leaves a bill closing rather than closed.** The invoice write retries
-  indefinitely by design, so `POST /bills/:id/close` blocks until Postgres comes back. That is the
-  deliberate trade: a visibly stuck bill beats a completed workflow whose invoice was never durably
-  stored. Closing is idempotent, so a client that gives up and retries later is safe.
+- **Closing holds the request for as long as collection takes, and that can be minutes.** The charge
+  activity allows five attempts with backoff on a 30-second timeout, so a payment processor that is
+  timing out rather than refusing drags the close request to roughly **2m45s** — well past what most
+  gateways will hold open — before the bill closes as `charge.status = "failed"`. A database outage
+  stretches it further still: the invoice write retries indefinitely by design, because a visibly stuck
+  bill beats a completed workflow whose invoice was never durably stored, so the request waits until
+  Postgres is back.
+
+  **Nothing is at risk while that happens**, which is why it is a limitation rather than a bug. The
+  bill is sealed *before* collection begins, so the total is already final and cannot change while the
+  caller waits; the workflow completes whether or not anyone is still listening; closing is idempotent;
+  and `GET /bills/:id` reports `closing` until the invoice is final and then serves it from the
+  projection. A caller that times out and retries, or simply reads the bill, loses nothing.
+
+  The fix is not to bound the wait and answer 202 — that would hand callers back the polling loop this
+  design exists to remove, and make the response shape conditional for the sake of the rare case.
+  It is to stop finalisation waiting on collection at all: run collection as its own workflow, so
+  closing returns the sealed invoice immediately and a charge that fails becomes separately
+  retryable. That is the same change the failed-charge limitation below asks for, not a second one.
+- **A failed charge is terminal, with no recovery path in the API.** Finalisation and capture are
+  already separate *outcomes* here — a declined card leaves a correct, sealed invoice rather than
+  destroying it, which is the point made under Design decisions. What they are not is separate
+  *lifecycles*: both live in one workflow, and closing completes it, so a bill whose charge failed can
+  never be signalled again. There is no "retry collection" endpoint and no dunning. Making them
+  separate lifecycles is the change described above, and it is what would let a failed charge be
+  retried, escalated or written off later.
 - **The projection is never reconciled.** Nothing sweeps for bills whose closing write is missing
   because a worker was down for longer than the workflow survived. A production deployment would run a
   periodic reconciliation over Temporal's visibility index against this table.
