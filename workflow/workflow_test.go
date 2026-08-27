@@ -512,6 +512,29 @@ func TestBillWorkflow_SkipsChargeOnZeroTotal(t *testing.T) {
 	env.AssertNotCalled(t, "ChargeBill", mock.Anything, mock.Anything)
 }
 
+// Credits are ordinary line items, so a bill's total can end up below zero. The
+// processor must never be handed that total: charging a negative amount is a
+// refund, and this workflow does not get to issue one by arithmetic.
+func TestBillWorkflow_SkipsChargeOnCreditBalance(t *testing.T) {
+	env := newTestEnv(t)
+
+	signalAt(env, 1*time.Hour, AddLineItemSignal,
+		AddLineItemRequest{ID: "item-1", Description: "API calls", Amount: usd(1999)})
+	signalAt(env, 2*time.Hour, AddLineItemSignal,
+		AddLineItemRequest{ID: "item-2", Description: "Goodwill credit", Amount: usd(-2500)})
+	signalAt(env, 3*time.Hour, CloseBillSignal, CloseBillRequest{Reason: CloseReasonManual})
+
+	env.ExecuteWorkflow(BillWorkflow, testInput(money.USD))
+	inv := completedInvoice(t, env)
+
+	require.Equal(t, usd(-501), inv.Bill.Total, "the credit stays on the sealed invoice")
+	require.Equal(t, ChargeSkipped, inv.Charge.Status)
+	require.Empty(t, inv.Charge.Reference)
+	require.Nil(t, inv.Charge.AttemptedAt)
+
+	env.AssertNotCalled(t, "ChargeBill", mock.Anything, mock.Anything)
+}
+
 // Finalising an invoice and capturing the payment are separate facts. A
 // declined card must not destroy a correctly totalled, sealed bill.
 func TestBillWorkflow_FailedChargeStillYieldsAClosedBill(t *testing.T) {

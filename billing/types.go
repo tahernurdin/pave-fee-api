@@ -38,9 +38,10 @@ type Bill struct {
 	CloseReason string     `json:"close_reason,omitempty"`
 }
 
-// Charge is the outcome of collecting a closed bill: succeeded, skipped (the
-// bill totalled zero) or failed. A failed charge still leaves a valid, sealed
-// bill — finalising an invoice and capturing payment are separate facts.
+// Charge is the outcome of collecting a closed bill: succeeded, skipped (there
+// was nothing to collect — the bill totalled zero, or ended in credit) or
+// failed. A failed charge still leaves a valid, sealed bill — finalising an
+// invoice and capturing payment are separate facts.
 type Charge struct {
 	Status      string     `json:"status"`
 	Reference   string     `json:"reference,omitempty"`

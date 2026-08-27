@@ -141,7 +141,9 @@ type ChargeStatus string
 const (
 	// ChargeSucceeded means the payment processor accepted the charge.
 	ChargeSucceeded ChargeStatus = "succeeded"
-	// ChargeSkipped means the bill totalled zero, so no charge was attempted.
+	// ChargeSkipped means there was nothing to collect, so no charge was
+	// attempted: the bill totalled zero, or its credits came to more than its
+	// fees and the balance is owed the other way.
 	ChargeSkipped ChargeStatus = "skipped"
 	// ChargeFailed means the charge activity exhausted its retries.
 	ChargeFailed ChargeStatus = "failed"

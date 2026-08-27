@@ -412,7 +412,19 @@ func drainSignals(ctx workflow.Context, state *BillState, addCh, closeCh workflo
 func collect(ctx workflow.Context, state *BillState) ChargeResult {
 	logger := workflow.GetLogger(ctx)
 
-	if state.Total.IsZero() {
+	// Nothing goes to the payment processor unless there is money to take. Zero
+	// is the empty bill. Negative is a bill whose credits came to more than its
+	// fees, and passing that total on would ask the processor to move the money
+	// the other way — a refund arrived at by arithmetic, which is not a thing
+	// this workflow should be able to do. The credit is left on the sealed
+	// invoice as a negative total for a human to settle: carrying it forward or
+	// refunding it are business decisions, and neither is collection.
+	switch {
+	case state.Total.Amount < 0:
+		logger.Warn("skipped charge: bill is in credit and needs settling by hand",
+			"bill_id", state.BillID, "total", state.Total.String())
+		return ChargeResult{Status: ChargeSkipped}
+	case state.Total.IsZero():
 		logger.Info("skipped charge: bill totals zero", "bill_id", state.BillID)
 		return ChargeResult{Status: ChargeSkipped}
 	}
