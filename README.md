@@ -321,9 +321,12 @@ what `POST /bills/:id/close` is for.
   "amount_minor_units": 1999, "currency": "USD" }
 ```
 
-`id` is an idempotency key. Delivery is at-least-once and the workflow dedupes on this key, so a
-retried add cannot double-charge: the repeat is refused with `409`, naming the amount already on the
-bill. Omit it and the server generates one per call — which makes a retry a second item.
+`id` is an idempotency key: delivery is at-least-once, the workflow dedupes on this key, and the fee
+lands on the bill exactly once however many times it is sent. What it does not do is replay the
+original response the way Stripe's idempotency keys do. The repeat is refused with
+`409 already_exists`, naming the amount already on the bill, and a client retrying after a timeout
+should read that as "already applied" rather than as a failure — the fee is on the bill either way.
+Omit the key and the server generates one per call, which makes a retry a second item.
 
 Negative `amount_minor_units` are allowed and represent a credit or adjustment.
 

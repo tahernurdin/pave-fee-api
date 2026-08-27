@@ -85,9 +85,12 @@ type CreateBillResponse struct {
 
 // AddLineItemParams accrues one fee onto an open bill.
 type AddLineItemParams struct {
-	// ID is an optional idempotency key. Supplying one makes a client retry
-	// safe: signal delivery is at-least-once, and the workflow dedupes on this
-	// field. The server generates one when it is absent.
+	// ID is an optional idempotency key. Supplying one makes a retry safe in
+	// the sense that matters: the workflow dedupes on this field, so the fee
+	// lands on the bill exactly once however many times it arrives. It does not
+	// replay the original response — the repeat is refused with 409
+	// already_exists, naming the amount already accrued. The server generates
+	// one when it is absent.
 	ID string `json:"id,omitempty"`
 
 	Description string `json:"description"`
