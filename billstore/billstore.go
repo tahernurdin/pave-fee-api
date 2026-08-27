@@ -146,6 +146,15 @@ func (s *Store) Upsert(ctx context.Context, bill workflow.BillState, charge *wor
 	// not the dead one's — and opened_at is both the listing's sort key and half
 	// the keyset cursor, so leaving it stale sorts the live bill by a timestamp
 	// belonging to a bill that no longer exists.
+	//
+	// It moves forward only, because the two guards above do not cover it. A
+	// terminated run's open write can still be in flight when its replacement's
+	// lands, and it arrives at a row that is open and uninvoiced — so both guards
+	// admit it, and a plain assignment would hand the sort key back to the dead
+	// run. GREATEST is the same "a projection that can go backwards is worse than
+	// one that lags" rule the first guard states, applied to the one column that
+	// escapes it. A replacement can never open earlier than the run it replaces,
+	// so the smaller value is never the right one.
 	var written string
 	err := s.db.QueryRow(ctx, `
 		INSERT INTO bills (
@@ -157,7 +166,7 @@ func (s *Store) Upsert(ctx context.Context, bill workflow.BillState, charge *wor
 		ON CONFLICT (id) DO UPDATE SET
 			status            = EXCLUDED.status,
 			period_end        = EXCLUDED.period_end,
-			opened_at         = EXCLUDED.opened_at,
+			opened_at         = GREATEST(bills.opened_at, EXCLUDED.opened_at),
 			closed_at         = EXCLUDED.closed_at,
 			close_reason      = EXCLUDED.close_reason,
 			total_minor_units = EXCLUDED.total_minor_units,

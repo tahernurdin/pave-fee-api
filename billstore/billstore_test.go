@@ -176,13 +176,6 @@ func TestUpsertRepeatsTheOpenWriteHarmlessly(t *testing.T) {
 	}
 }
 
-// The period column is derived from PeriodStart in UTC, by the same rule the
-// API uses to build the bill id. They have to agree: the id carries a period,
-// listings range-filter on this column, and a bill indexed under a month its own
-// id does not name would be missing from exactly the listing that asks for it.
-//
-// A PeriodStart east of UTC is what tells the two rules apart — here it is
-// September locally and August in UTC.
 // A month re-created after its run died unsealed takes over the row, opened_at
 // included.
 //
@@ -215,6 +208,48 @@ func TestUpsertRepairsOpenedAtWhenAMonthIsReopened(t *testing.T) {
 	}
 }
 
+// A late write from a run that has already been replaced does not drag opened_at
+// back with it.
+//
+// Termination does not reach into an activity already executing, so the dead
+// run's open write can still land after its replacement's. It arrives at a row
+// that is open and uninvoiced, which is what both guards on the write admit — so
+// nothing but opened_at's own rule stops it handing the sort key back to a bill
+// that no longer exists.
+func TestUpsertKeepsOpenedAtFromAStaleWriteOfAReplacedRun(t *testing.T) {
+	t.Parallel()
+	s, db := newStore(t)
+
+	dead := openBill("cust_42", augustStart, openedAt)
+	mustUpsert(t, s, dead, nil)
+
+	// The replacement opens and writes first.
+	reopened := openBill("cust_42", augustStart, openedAt.Add(6*time.Hour))
+	mustUpsert(t, s, reopened, nil)
+
+	// The dead run's in-flight open write finally commits, carrying the earlier
+	// timestamp it was dispatched with.
+	mustUpsert(t, s, dead, nil)
+
+	var got time.Time
+	if err := db.QueryRow(context.Background(),
+		`SELECT opened_at FROM bills WHERE id = $1`, dead.BillID).Scan(&got); err != nil {
+		t.Fatalf("read opened_at: %v", err)
+	}
+	if !got.Equal(reopened.OpenedAt) {
+		t.Errorf("opened_at = %s, want the live run's %s: a stale write from the "+
+			"replaced run moved the listing's sort key backwards",
+			got.UTC(), reopened.OpenedAt.UTC())
+	}
+}
+
+// The period column is derived from PeriodStart in UTC, by the same rule the
+// API uses to build the bill id. They have to agree: the id carries a period,
+// listings range-filter on this column, and a bill indexed under a month its own
+// id does not name would be missing from exactly the listing that asks for it.
+//
+// A PeriodStart east of UTC is what tells the two rules apart — here it is
+// September locally and August in UTC.
 func TestUpsertIndexesThePeriodTheBillIDCarries(t *testing.T) {
 	t.Parallel()
 	s, db := newStore(t)
