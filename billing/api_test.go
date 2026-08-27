@@ -577,10 +577,60 @@ func TestAddLineItemDoesNotQueryTheBill(t *testing.T) {
 	}
 }
 
-// An id already on the bill is 409 already_exists — the same code, and the same
-// rule, as a second create for a bill that already exists. The message carries
-// the accrued amount, because Encore's error metadata does not reach the client
-// and a caller that retried after a timeout needs to know what it is looking at.
+// The one field that makes a retried add free rather than merely harmless: the
+// item's idempotency key travels as the update's id, so the Temporal server
+// recognises the repeat and answers it with the first update's result instead
+// of delivering it again.
+//
+// Dropping the field breaks nothing else here. The item still accrues, and the
+// retry still cannot double-charge, because the workflow's own dedupe catches
+// it. What is lost is the answer that retry gets — 409 with its figures in a
+// prose string, rather than 200 with them in fields — and no other test can see
+// that, so it is pinned by name.
+//
+// The assertion is against the key in the payload rather than the one in the
+// request, which is the stronger claim: the server dedupes on exactly the
+// string the workflow dedupes on, whitespace already trimmed off both. Two
+// clients spelling one key "item-1" and " item-1 " must collapse to one fee.
+func TestAddLineItemSendsTheItemIDAsTheUpdateID(t *testing.T) {
+	t.Parallel()
+
+	var sent client.UpdateWorkflowOptions
+	svc := serviceWith(t, &fakeTemporal{
+		updateWorkflow: func(_ context.Context, opts client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error) {
+			sent = opts
+			return updateResult{item: workflow.LineItem{ID: "item-1"}}, nil
+		},
+	})
+
+	params := validItem()
+	params.ID = "  item-1  "
+	if _, err := svc.AddLineItem(context.Background(), testBillID, params); err != nil {
+		t.Fatalf("AddLineItem: %v", err)
+	}
+
+	if len(sent.Args) != 1 {
+		t.Fatalf("update carried %d args, want the line item", len(sent.Args))
+	}
+	req, ok := sent.Args[0].(workflow.AddLineItemRequest)
+	if !ok {
+		t.Fatalf("update arg is %T, want workflow.AddLineItemRequest", sent.Args[0])
+	}
+
+	if sent.UpdateID != req.ID {
+		t.Errorf("UpdateID = %q, want the item's idempotency key %q: without it "+
+			"Temporal cannot recognise a retry, and the caller is refused instead "+
+			"of being handed the item it first accrued", sent.UpdateID, req.ID)
+	}
+}
+
+// An id already on the bill is 409 already_exists. A retry through this endpoint
+// does not produce it — the item id is the update id, so Temporal replays the
+// original result — which leaves the transports crossing: an item signalled in
+// and then added again over an update, or resent by hand under a different
+// update id. Two requests genuinely claiming one key, and the caller is told
+// which. The message carries the accrued amount, because Encore's error metadata
+// does not reach the client.
 func TestAddLineItemRefusesAnIDAlreadyOnTheBill(t *testing.T) {
 	t.Parallel()
 

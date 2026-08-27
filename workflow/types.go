@@ -56,8 +56,11 @@ const (
 	// ErrTypeCurrencyMismatch means the item's currency was not the bill's.
 	ErrTypeCurrencyMismatch = "CurrencyMismatch"
 	// ErrTypeDuplicateItem means the bill already has a line item under this
-	// idempotency key. The item is not accrued twice and the caller is told,
-	// rather than handed a success carrying figures it did not send.
+	// idempotency key, and the add reached the workflow by a route the Temporal
+	// server could not dedupe — a plain retry through the API is replayed by the
+	// server instead, because the key is the update's id. The item is not
+	// accrued twice and the caller is told, rather than handed a success
+	// carrying figures it did not send.
 	ErrTypeDuplicateItem = "DuplicateLineItem"
 	// ErrTypeInvalidItem covers the request being unusable on its own terms: no
 	// idempotency key, or an amount that cannot be added to the running total.
@@ -204,10 +207,11 @@ var ItemIDPattern = regexp.MustCompile(
 // update.
 //
 // ID is a required idempotency key, and required of every caller: delivery is
-// at-least-once on either transport, so the same add can arrive twice, and the
-// workflow dedupes on this field alone. Over the update the repeat is refused so
-// the caller learns of it; over the signal, where there is nobody to answer, it
-// is logged and dropped.
+// at-least-once on either transport, so the same add can arrive twice. The
+// billing service sends it as the update's id, which is what lets the Temporal
+// server answer a retry with the original result; the workflow dedupes on this
+// field as well, for the repeats the server never sees — over the signal, where
+// there is nobody to answer, such a repeat is logged and dropped.
 //
 // The key is never generated on the caller's behalf. A key the server invents
 // is a different key on every retry, which makes a retried fee a second fee —

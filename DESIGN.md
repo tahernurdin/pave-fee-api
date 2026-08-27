@@ -146,26 +146,43 @@ default therefore turned the most common failure mode into a second fee on a cus
 the only mistake in this API that costs real money. An absent key is now `400 invalid_argument`, and
 the message says what the field is for rather than reciting the character class.
 
-**A repeated item id is `409 already_exists`, the same as a repeated bill.** The workflow dedupes on
-the item id alone, and a key already on the bill is refused rather than quietly returning the item
-accrued the first time — which is exactly what `POST /bills` does for a bill that already exists. One
-rule across the API: if the thing is already there, you are told, not handed a success you have to
-inspect. The message names the amount already on the bill, since a caller retrying after a timeout
-needs to know what it is looking at and Encore's error metadata does not reach the client.
+**A repeated item id replays the first response, and the Temporal server is what does the replaying.**
+The item's key is sent as the update's `UpdateID`. An update id is unique within a workflow, so the
+server recognises a resent add before it is delivered a second time and answers it with the outcome
+the first update produced: `200` carrying the line item as first accrued — its `added_at`, its
+amount — in the same fields a first-time add returns them in. A retry that arrives while the first
+update is still running attaches to it and waits on the same outcome, so a client that timed out and
+resent cannot race itself either.
 
-This is the weakest argument in this section, and worth naming as such. Replaying the original
-response — 200 with the item as first accrued — is what an idempotency key means nearly everywhere
-else, and it is strictly more useful to the client that retried: the 409 carries its information in a
-prose string, so a caller cannot recover `added_at` or the accrued amount programmatically. The
-create analogy is doing more work than it can bear, because a create carries no key and an add now
-does. It stands for consistency, not because the case is decisive.
+The scope needs no arranging: an update id is unique per workflow, the workflow is the bill, and an
+item id is unique per bill. The service sends the key *after* trimming, which is the property worth
+naming — the server dedupes on exactly the string the workflow dedupes on, so `item-1` and ` item-1 `
+are one fee and not two.
 
-That means **a client retrying after a timeout gets 409, and should read it as "already applied"**
-rather than as failure. `POST /bills` has always imposed that, which is the point of matching it.
+This is what an idempotency key means nearly everywhere else, Stripe included, and it is strictly
+more useful than the alternative: a client that retried recovers the accrued figures programmatically
+instead of parsing them out of an error string. It also costs nothing to hold — the field was always
+there, and leaving it unset is what made the endpoint owe the caller an explanation.
 
-This is the one place where moving to Update changed behaviour rather than just plumbing. While an
-add was a signal there was nobody to answer, so a repeat could only be a 200 and a log line; the
-choice was between two ways of saying nothing. An update can refuse, so it does.
+Where it stops short of Stripe is a key reused with *different* content: that replays the first
+accrual too, rather than reporting the mismatch. The server dedupes on the update id and never
+delivers the second payload, so the workflow — the only thing holding the first item — is never in a
+position to compare them. Catching it would mean fingerprinting each request against its key, which
+is a store this design does not have and a second place for the truth to live. The response carries
+the item the bill holds rather than the request echoed back, so a caller that reused a key by
+accident can see that the amount it was given is not the amount it sent.
+
+**The workflow still dedupes on the key, and that refusal is now the backstop.** `seen` catches what
+the server cannot: an add that crossed transports — signalled in, then added again over an update —
+or one resent by hand under a fresh update id. Those are two requests genuinely claiming one key
+rather than one request arriving twice, so `409 already_exists` naming the amount already on the bill
+is the right answer there. What it is no longer is the answer a retrying client gets.
+
+Both halves are load-bearing and neither subsumes the other. Without `UpdateID` the fee still lands
+once — the workflow would refuse the repeat — but the caller is told about it instead of being handed
+it. Without `seen` the signal path has no dedupe at all. The service test pins the first (the update
+carries the key from the payload as its id) and the workflow test pins the second (three adds, three
+update ids, one item on the bill).
 
 **`POST /bills/:id/close` is idempotent within the period it can address.** Closing an already-closed
 bill is the same request arriving twice, not an error, and returns the invoice produced the first
@@ -666,7 +683,11 @@ three cases are the whole rule: Temporal's `NotFound` plus a store error is a 50
 store healthy is a 404, and anything that is not a `NotFound` keeps its own code either way.
 
 Also verified to bite: removing the branch that turns an add's `NotFound` into a 409 fails exactly one
-test, with `error code = not_found, want aborted`.
+test, with `error code = not_found, want aborted`. Commenting out the add's `UpdateID` fails exactly
+one too — `UpdateID = "", want the item's idempotency key "item-1"` — which is the reason that test
+exists. Everything else about a retry survives the field being dropped: the item still accrues once,
+because the workflow's own dedupe catches the repeat. Only the answer the retry gets changes, and no
+other test is looking at it.
 
 **Health.** `billing/health_test.go` uses the same fake for the case the [split](#two-services)
 created: Temporal answering perfectly well and reporting nobody polling. That is the one state no

@@ -86,11 +86,12 @@ type CreateBillResponse struct {
 
 // AddLineItemParams accrues one fee onto an open bill.
 type AddLineItemParams struct {
-	// ID is a required idempotency key. It makes a retry safe in the sense that
-	// matters: the workflow dedupes on this field, so the fee lands on the bill
-	// exactly once however many times it arrives. It does not replay the original
-	// response — the repeat is refused with 409 already_exists, naming the amount
-	// already accrued.
+	// ID is a required idempotency key, and it behaves the way the name is
+	// usually meant: the fee lands on the bill exactly once however many times
+	// it arrives, and a repeat replays the original response — 200 with the item
+	// as first accrued — rather than reporting a collision. The key is the id of
+	// the Temporal Update that carries the item, so the dedupe and the replay are
+	// both the server's, not a table this service keeps.
 	//
 	// The server does not supply one when it is absent, and used to. A key the
 	// server invents is a new key on every attempt, so it dedupes nothing; it
@@ -125,14 +126,16 @@ type AddLineItemParams struct {
 type AddLineItemResponse struct {
 	BillID string `json:"bill_id"`
 
-	// ItemID is the idempotency key the item was accrued under — the one
-	// supplied, or the one generated when the client supplied none.
+	// ItemID is the idempotency key the item was accrued under, which is always
+	// the one the caller supplied: the key is required, and the server never
+	// invents one.
 	ItemID string `json:"item_id"`
 
 	// Item is the line item as the bill now holds it, which is not merely the
 	// request echoed back: AddedAt is the workflow's clock, so it is a figure
-	// the API could not have invented. A repeat of an earlier add does not
-	// reach here at all — it is refused with 409.
+	// the API could not have invented. A repeat of an earlier add arrives here
+	// too, carrying that first accrual unchanged — which is what makes the
+	// figures in this response safe to record on a retried call.
 	Item LineItem `json:"item"`
 }
 

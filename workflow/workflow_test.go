@@ -303,9 +303,15 @@ func TestBillWorkflow_UpdateAccruesAndReturnsTheItem(t *testing.T) {
 	require.Equal(t, usd(1999), inv.Bill.Total)
 }
 
-// A key already on the bill is refused, the way a second create for an existing
-// bill is refused — and the refusal names the amount already accrued, because
-// that is the one thing the caller cannot see from the error alone.
+// A key already on the bill is refused, and the refusal names the amount
+// already accrued, because that is the one thing the caller cannot see from the
+// error alone.
+//
+// This is the workflow's own backstop, not what an API retry meets: the service
+// sends an item's key as the update's id, so the Temporal server replays the
+// first result and the repeat never arrives here. Each add below carries its
+// own update id, which is precisely the case the server cannot collapse — an
+// operator resending by hand, or an add that crossed from the signal transport.
 //
 // It holds whether or not the repeat agrees about the amount: the key is what
 // identifies the item, so both are the same mistake and both are told about.

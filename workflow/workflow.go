@@ -118,9 +118,16 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 	// Delivery is at-least-once on both transports, so the same add can arrive
 	// more than once and has to collapse to one item.
 	//
-	// An index rather than a bare marker, because the update path answers a
-	// repeat with the item already accrued — and an index rather than a copy of
-	// that item, because the bill is already holding it.
+	// It is the backstop rather than the first line of defence. The service
+	// sends an item's key as the update's id, so an ordinary retry is recognised
+	// by the Temporal server and never reaches this workflow at all. What does
+	// reach it is an add that crossed transports — signalled once and updated
+	// again, or resent under a different update id — and that is what this map
+	// catches.
+	//
+	// An index rather than a bare marker, because the refusal names the amount
+	// already accrued — and an index rather than a copy of that item, because
+	// the bill is already holding it.
 	seen := make(map[string]int)
 
 	// The query handler is registered before anything that can block, so the
@@ -321,14 +328,13 @@ func validateLineItem(state *BillState, seen map[string]int, req AddLineItemRequ
 			"amount must not be zero", ErrTypeInvalidItem)
 	}
 
-	// A key already on the bill is refused, the same way a second create for an
-	// existing bill is refused rather than quietly returning the first one.
-	//
-	// The alternative — answering a repeat with the item already accrued — was
-	// what this did while adds were signals, because a signal has no way to say
-	// no and 200 was the only honest code available. An update can refuse, so
-	// the caller is now told plainly instead of being handed a success carrying
-	// an amount it did not send.
+	// A key already on the bill is refused. This is not what an API retry meets
+	// — there the item id is the update id and the Temporal server replays the
+	// first result — so what lands here is an add that took a route the server
+	// cannot dedupe: signalled in and then updated, or resent under a fresh
+	// update id. Two different requests genuinely claiming one key, in other
+	// words, and the honest answer is to say which key rather than to accrue a
+	// second fee or to hand back figures the caller did not send.
 	//
 	// The message names the accrued amount, because that is what a caller needs
 	// to know and Encore's error metadata does not reach it.

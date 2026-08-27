@@ -200,7 +200,7 @@ Errors use Encore's [`errs`](https://encore.dev/docs/go/primitives/api-errors) p
 | Bill for that period is already closed, and a billed period does not reopen | `already_exists` | 409 |
 | Closing a bill whose period has ended — read it with `GET /bills/:id` | `aborted` | 409 |
 | Line item on a closed bill | `aborted` | 409 |
-| Repeated line item id | `already_exists` | 409 |
+| Line item id already on the bill, sent by a route that bypasses the replay below | `already_exists` | 409 |
 | Currency does not match the bill | `invalid_argument` | 400 |
 | Line item with no idempotency key | `invalid_argument` | 400 |
 | Malformed bill id, bad currency, bad page size or period range | `invalid_argument` | 400 |
@@ -233,11 +233,17 @@ locally and 0 (uncapped) everywhere else.
   "amount_minor_units": 1999, "currency": "USD" }
 ```
 
-`id` is a **required** idempotency key: delivery is at-least-once, the workflow dedupes on this key,
-and the fee lands on the bill exactly once however many times it is sent. What it does not do is
-replay the original response the way Stripe's idempotency keys do — the repeat is refused with
-`409 already_exists`, naming the amount already on the bill. A client retrying after a timeout should
-read that as "already applied" rather than as a failure.
+`id` is a **required** idempotency key, and it behaves the way Stripe's does: the fee lands on the
+bill exactly once however many times it is sent, and a repeat replays the original response — `200`
+carrying the item as first accrued, `added_at` and amount included, in the same fields a first-time
+add returns them in. The key is sent as the id of the Temporal Update that carries the item, so the
+dedupe and the replay are both the server's rather than a table this service keeps. A client that
+timed out can simply send the request again.
+
+The workflow dedupes on the key as well, for adds the server cannot recognise as repeats: one
+signalled in and then added again over an update, or resent by hand under a different update id.
+Those are two requests claiming one key rather than one request arriving twice, and they get
+`409 already_exists` naming the amount already on the bill.
 
 It is required rather than defaulted because a key the server invents is a *different* key on every
 attempt, and a client that timed out cannot tell a lost request from a lost response. Retrying is the
@@ -294,12 +300,19 @@ curl -X POST "$API/bills/$BILL/items" -H 'Content-Type: application/json' \
 ```
 
 `added_at` is the workflow's own clock, so the response reports the bill rather than echoing the
-request. Run that exact command again → `409`, and the bill is unchanged:
+request. Run that exact command again → `200`, the same response byte for byte, and the bill still
+holds one item:
 
 ```json
-{"code":"already_exists",
- "message":"line item \"aug-overage\" is already on bill \"bill::cust_42::USD::2026-08\" for 2.50 USD"}
+{"bill_id":"bill::cust_42::USD::2026-08","item_id":"aug-overage",
+  "item":{"id":"aug-overage","description":"Storage",
+    "amount":{"minor_units":250,"display":"2.50","currency":"USD"},
+    "added_at":"2026-08-27T09:50:08.808712404Z"}}
 ```
+
+That `added_at` is the first accrual's, not this call's. The item id is sent as the id of the Temporal
+Update carrying it, so the server recognised the repeat and answered it with the first update's
+result rather than delivering it again.
 
 **A GEL fee on a USD bill** → `400`
 
@@ -474,6 +487,10 @@ The sharpest ones; the full list with reasoning is in
 - **`ChargeBill` is a mock.** It logs and returns a reference derived from the bill id.
 - **Nothing enforces that `billing` and `billingworker` are configured alike**, and nothing here
   guarantees they land in separate processes — that is Encore Cloud allocation, set outside this repo.
+- **An idempotency key reused with a different amount replays the first accrual**, where Stripe would
+  report the mismatch. The Temporal server dedupes on the key and never delivers the second payload,
+  so nothing is in a position to compare the two. The response carries the item the bill holds, so a
+  caller that reused a key by accident can see that the figures it got are not the figures it sent.
 - **A fee that arrives before its bill exists is refused, not queued.** Nothing here opens month N+1.
 - **No authentication.** The endpoints are `public`.
 

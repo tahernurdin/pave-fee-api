@@ -208,11 +208,11 @@ func endedWithoutInvoice(billID string, status enums.WorkflowExecutionStatus) er
 // rather than guessed at from a reading taken beforehand — and the response
 // carries the line item as the bill now holds it.
 //
-// id is required, and is what makes retries safe. The workflow dedupes on that
-// key, so a retried add cannot double-charge — the repeat is refused with 409,
-// naming the amount already on the bill, the same way a second create for an
-// existing bill is refused. A client retrying after a timeout should read that
-// as "already applied" rather than as a failure.
+// id is required, and is what makes retries safe. It travels as the update's
+// own id, so a retried add is recognised by the Temporal server before the
+// workflow ever sees it and answered with the first update's result: the repeat
+// is a 200 carrying the item as first accrued — its amount, its added_at — and
+// the fee lands once however many times it is sent.
 //
 // It is required rather than optional because a key the server invents is a new
 // key on every attempt, and a client that timed out cannot tell a lost request
@@ -239,6 +239,25 @@ func (s *Service) AddLineItem(ctx context.Context, id string, params *AddLineIte
 		WorkflowID: id,
 		UpdateName: workflow.AddLineItemUpdate,
 		Args:       []any{item},
+
+		// The item's idempotency key is the update's id, and that one field is
+		// what makes a retry replay rather than fail. An update id is unique
+		// within a workflow at the Temporal server, so a second update under a
+		// key this bill already accrued is not delivered again: the server
+		// returns the outcome the first one produced, and the caller gets the
+		// line item as first accrued rather than an error naming it. A retry
+		// that arrives while the first update is still running attaches to it
+		// and waits on the same outcome, so a client that timed out and resent
+		// cannot race itself either.
+		//
+		// The scope lines up exactly, with nothing to arrange: an update id is
+		// unique per workflow, the workflow is the bill, and an item id is
+		// unique per bill. What the server cannot dedupe is an add arriving any
+		// other way — over the signal transport, which carries no update id at
+		// all, or resent by an operator under a fresh one — and the workflow's
+		// own dedupe still refuses those. That is where the 409 now comes from,
+		// and only from there; see addLineItemError.
+		UpdateID: item.ID,
 
 		// Wait for the handler to finish rather than merely for the server to
 		// admit the update. Returning at Accepted would put us back where the
@@ -440,9 +459,15 @@ func (s *Service) addLineItemError(ctx context.Context, err error, billID string
 				Msg(appErr.Message()).Err()
 
 		case workflow.ErrTypeDuplicateItem:
-			// The same answer CreateBill gives for a bill that already exists.
-			// One rule across the API: if the thing is already there, you are
-			// told so rather than handed a success you have to inspect.
+			// A key the bill already holds, arriving as an update the server did
+			// not recognise as a repeat. A retry through this endpoint cannot
+			// produce that — the item id is the update id, so Temporal replays
+			// the original result instead — which leaves the crossings between
+			// the two transports: an item signalled in, then added again over an
+			// update, or an add resent by hand under a different update id. The
+			// item is not accrued twice and the caller is told which key it
+			// collided with, rather than handed a success carrying figures it
+			// did not send.
 			return errs.B().Code(errs.AlreadyExists).
 				Meta("bill_id", billID).Msg(appErr.Message()).Err()
 
