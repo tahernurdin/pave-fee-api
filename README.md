@@ -20,6 +20,7 @@ completed workflow's history is on a retention clock and an invoice is not.
 - [What is the correct type to store money?](#what-is-the-correct-type-to-store-money)
 - [API semantics](#api-semantics)
 - [Design decisions](#design-decisions)
+  - [Evolving the workflow](#evolving-the-workflow)
 - [Testing](#testing)
 - [Known limitations](#known-limitations)
 - [Requirements checklist](#requirements-checklist)
@@ -530,6 +531,68 @@ continuing as new around 10k events and hard-limits at roughly 50k. A monthly bi
 that. A workflow accruing per-API-call fees would not, and the fix is to periodically
 `ContinueAsNew` with the running total and a compacted item list carried forward.
 
+### Evolving the workflow
+
+A bill runs for up to a calendar month, which guarantees deploys land while executions are in flight.
+Temporal replays a running workflow's recorded history against whatever code is deployed *now*, so
+this is not a rare hazard to be handled eventually — it is the normal case for any change to this
+file.
+
+**What breaks replay is the sequence of commands**, not the code around it. Scheduling an activity,
+starting or cancelling a timer, starting a child workflow, a side effect, or a selector change that
+reorders any of those — each must line up with what history recorded. Everything else is free:
+logging, error messages, comments, renames, validation that runs before the first command, and struct
+fields that do not change which commands are issued.
+
+**Position matters as much as the change.** A new command added where in-flight workflows have
+*already executed past* conflicts with their recorded history and wedges them. The same command added
+somewhere they have not yet reached simply appends new history and is safe. The projection commit is
+the worked example, and it is why only one of its two writes was ever a risk:
+
+| Write | Position | Needs a patch? |
+|---|---|---|
+| Opening projection write | Near the top — every open bill is already past it | **Yes.** Replay would find an activity their history has no record of |
+| Closing projection write | At close, which no open bill has reached | No. It appends new history when the bill eventually closes |
+
+**The mechanism is `workflow.GetVersion`.** The guarded shape for a command that has to be added at a
+point workflows have passed:
+
+```go
+v := workflow.GetVersion(ctx, "add-open-projection", workflow.DefaultVersion, 1)
+if v != workflow.DefaultVersion {
+    // Only bills started after this change run the new command; older bills
+    // skip it and keep replaying cleanly.
+    persist(ctx, openProjectionOptions, state, nil)
+}
+```
+
+**The patch ships with the change, never after it.** Adding a guard once the unguarded code has
+already run breaks the very workflows it is meant to protect: their history contains the command, but
+no version marker, so the guard sends them down the branch that skips it. If a change has already
+been deployed unguarded, the recovery is to leave it and let those bills drain — not to patch
+retroactively.
+
+**Removing a patch.** Once every bill that predates the change has closed — a month, plus slack for
+anything reopened — collapse the branch back to the unguarded call and delete the fixture that pinned
+the old shape. Version branches are meant to be temporary; a workflow that accumulates them
+permanently is a workflow nobody can read.
+
+**There are no version branches in this codebase today,** and that is deliberate rather than an
+oversight. The projection change was never deployed, so no bill anywhere has a history that predates
+it. A `GetVersion` guard for a change no running workflow has ever seen would add a permanent branch
+protecting nothing, and — per the ordering rule above — could only ever be wrong. What the repo has
+instead is the enforcement: the replay tests below fail the moment a change alters the command
+sequence, which is the point at which this section stops being theory.
+
+**The alternative is worker deployment versioning.** `worker.Options.DeploymentOptions` together with
+`VersioningBehavior: Pinned` lets in-flight bills finish on the exact build they started on, so no
+branches ever accumulate in the code. For month-long workflows that is arguably the better model, and
+it is the direction Temporal has been moving. The cost here is deployment shape rather than code: an
+old worker has to stay alive until its bills drain, and because this worker runs *inside* the Encore
+service, that means keeping an old service deployment running for a month. Patching keeps one
+deployment and pays in code instead, which is the cheaper trade at this size — but the choice would be
+worth revisiting with real traffic.
+
 ## Testing
 
 ```bash
@@ -551,6 +614,25 @@ Encore and run under plain `go test` too.
   failed opening write does not harm the bill, and that a failed invoice write refuses to let the
   workflow complete. The activity is stubbed by name, which is what lets a package that cannot import
   Encore test the behaviour of a database write.
+- **`billing/workflow/replay_test.go`** — determinism regression tests. Three real histories, captured
+  from bills run end to end against a Temporal server and committed under
+  [`billing/workflow/testdata/`](billing/workflow/testdata/), are replayed against the current code.
+  They cover the three distinct command sequences a bill can produce: a manual close with a charge, a
+  close from the durable timer (`TIMER_FIRED` rather than `TIMER_CANCELED`), and a zero-total bill that
+  skips the charge activity entirely. Replay executes no activities and needs no server, so these run
+  under plain `go test` like the rest of the package.
+
+  Verified to actually catch a break, rather than passing vacuously: inserting one extra activity call
+  near the top of `BillWorkflow` fails all three fixtures. To capture a new one:
+
+  ```bash
+  temporal workflow show --workflow-id 'bill::cust_42::USD::2026-08' --output json \
+    > billing/workflow/testdata/<name>.json
+  ```
+
+  Capture against a warm app — a cold start records `WORKFLOW_TASK_TIMED_OUT` events that make a noisy
+  fixture. When a change legitimately alters the command sequence, add a fixture for the new shape
+  rather than re-capturing the old ones; see [Evolving the workflow](#evolving-the-workflow).
 - **`billing/validate_test.go`** — every validation rule and the error code it produces, called
   directly as free functions.
 
@@ -574,7 +656,15 @@ Encore and run under plain `go test` too.
 - **A workflow terminated from outside stays `open` in the projection.** The closing row is written by
   the workflow, so a bill killed with `temporal workflow terminate` never writes one. `GET /bills/:id`
   still reports the truth, because it falls through to Temporal for anything not closed.
-- **`ChargeBill` is a mock.** It logs and returns a reference derived from the bill id.
+- **`ChargeBill` is a mock.** It logs and returns a reference derived from the bill id. One consequence
+  for the replay fixtures: a *failed* charge cannot be captured from a real run, because the mock only
+  fails on inputs the API cannot produce. That path is covered by
+  `TestBillWorkflow_FailedChargeStillYieldsAClosedBill` under the test environment instead, and the
+  third fixture covers the skipped-charge sequence.
+- **Changing `BillWorkflow` needs a versioning plan, and the replay tests only tell you when.** They
+  fail on a command-sequence change; deciding whether it needs a `workflow.GetVersion` guard, and
+  removing that guard once the old bills have drained, is a judgement call nothing here automates. See
+  [Evolving the workflow](#evolving-the-workflow).
 - **The worker runs in the Encore process.** It polls only while the service is up. Workflows are
   unaffected — their state is on the Temporal server — but nothing progresses while the API is down.
 - **A database outage at close leaves a bill closing rather than closed.** The invoice write retries
