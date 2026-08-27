@@ -175,6 +175,18 @@ encore run
 The app is unlinked from the Encore Platform (`encore.app` has an empty `id`), so it clones and runs
 without an Encore account.
 
+> **Restarting the Temporal dev server? Reset the projection with it.** The dev server holds its state
+> in memory, so a restart forgets every bill; the Postgres projection lives in a Docker volume and does
+> not. Re-run the walkthrough in the same calendar month and `POST /bills` answers `201` — Temporal has
+> no record of the id — items accrue, and then `POST /bills/:id/close` never returns: the new run's
+> seal meets the sealed invoice the previous session left under that id, the [write-once
+> guard](billstore/billstore.go#L166-L196) refuses it, and the persist activity retries without limit
+> by design. Meanwhile `GET /bills/:id` serves the *old* invoice. That is the production trade working
+> as intended — a bill billed twice parks visibly rather than overwriting a charged invoice
+> ([DESIGN.md § Known limitations](DESIGN.md#known-limitations)) — but locally it is just a wedged
+> demo. So after `temporal server start-dev` restarts, run `encore db reset billing` — or use a fresh
+> `customer_id` for each run.
+
 ```bash
 encore test ./...   # all tests
 ```
