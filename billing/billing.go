@@ -21,8 +21,10 @@ import (
 	"fmt"
 	"time"
 
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/worker"
 
@@ -44,13 +46,37 @@ var (
 	taskQueue = envName + "-billing"
 )
 
+// temporalClient is the slice of Temporal's client surface this service uses —
+// six methods out of several dozen.
+//
+// Naming it is what makes the endpoints testable. The branches with the most
+// error-mapping logic are exactly the ones a real server will not produce on
+// demand: a signal landing on a workflow that completed underneath us, a
+// workflow that terminated without ever yielding an invoice, a query against a
+// bill that has just gone. A fake reaches them in a unit test; integration
+// testing reaches them by luck.
+//
+// client.Client satisfies it — asserted below, so a drift in the SDK's
+// signatures is a compile error rather than a surprise — and nothing changes at
+// runtime.
+type temporalClient interface {
+	ExecuteWorkflow(ctx context.Context, options client.StartWorkflowOptions, workflow any, args ...any) (client.WorkflowRun, error)
+	GetWorkflow(ctx context.Context, workflowID, runID string) client.WorkflowRun
+	SignalWorkflow(ctx context.Context, workflowID, runID, signalName string, arg any) error
+	QueryWorkflow(ctx context.Context, workflowID, runID, queryType string, args ...any) (converter.EncodedValue, error)
+	DescribeWorkflowExecution(ctx context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error)
+	Close()
+}
+
+var _ temporalClient = (client.Client)(nil)
+
 // Service owns the Temporal client and the worker that executes bill
 // workflows. Encore constructs it once via initService and hands it to every
 // endpoint, which is what lets the endpoints stay free of global state.
 //
 //encore:service
 type Service struct {
-	client client.Client
+	client temporalClient
 	worker worker.Worker
 }
 

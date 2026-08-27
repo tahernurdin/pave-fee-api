@@ -674,6 +674,16 @@ Encore and run under plain `go test` too.
   rather than re-capturing the old ones; see [Evolving the workflow](#evolving-the-workflow).
 - **`billing/validate_test.go`** — every validation rule and the error code it produces, called
   directly as free functions.
+- **`billing/api_test.go`** — the endpoints themselves, over a fake Temporal client. The service
+  depends on a six-method `temporalClient` interface rather than on `client.Client`, so a test can
+  construct a `Service` by hand and drive the branches a real server will not produce on demand: a
+  signal landing on a workflow that completed a millisecond earlier (409, not 404), the
+  `NotFound`/`Describe` dance that makes closing idempotent, a bill whose workflow was terminated by an
+  operator, and the full Temporal-error-to-HTTP-code table. Encore does not intercept a method call on
+  a hand-built struct, so `initService` never runs and nothing is dialled.
+
+  Also verified to bite: removing the branch that turns a signal `NotFound` into a 409 fails exactly
+  one test, with `error code = unavailable, want aborted`.
 
 ## Known limitations
 

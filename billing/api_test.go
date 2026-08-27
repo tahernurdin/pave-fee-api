@@ -1,0 +1,422 @@
+package billing
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	workflowpb "go.temporal.io/api/workflow/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
+
+	"encore.app/billing/money"
+	"encore.app/billing/workflow"
+	"encore.dev/beta/errs"
+)
+
+// Endpoint tests over a fake Temporal client.
+//
+// What these reach that an integration test cannot reach on demand: a signal
+// landing on a workflow that completed a millisecond ago, a bill whose workflow
+// was terminated by an operator, a Temporal frontend that is refusing calls.
+// Those are the branches carrying the most error-mapping logic and the least
+// chance of being exercised by hand, and until temporalClient existed they were
+// only reachable by luck.
+//
+// The Service is constructed directly rather than resolved through Encore, so
+// initService never runs and no Temporal server is dialled.
+
+const testBillID = "bill::cust_42::USD::2026-08"
+
+// fakeTemporal implements temporalClient with a function per method. A test
+// wires only the calls it expects; anything else fails where it happens, so a
+// wrong call site is named rather than arriving as a nil dereference.
+type fakeTemporal struct {
+	t *testing.T
+
+	executeWorkflow func(context.Context, client.StartWorkflowOptions, any, ...any) (client.WorkflowRun, error)
+	getWorkflow     func(context.Context, string, string) client.WorkflowRun
+	signalWorkflow  func(context.Context, string, string, string, any) error
+	queryWorkflow   func(context.Context, string, string, string, ...any) (converter.EncodedValue, error)
+	describe        func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error)
+}
+
+var _ temporalClient = (*fakeTemporal)(nil)
+
+func (f *fakeTemporal) ExecuteWorkflow(ctx context.Context, opts client.StartWorkflowOptions, wf any, args ...any) (client.WorkflowRun, error) {
+	if f.executeWorkflow == nil {
+		f.t.Helper()
+		f.t.Fatal("unexpected call to ExecuteWorkflow")
+	}
+	return f.executeWorkflow(ctx, opts, wf, args...)
+}
+
+func (f *fakeTemporal) GetWorkflow(ctx context.Context, workflowID, runID string) client.WorkflowRun {
+	if f.getWorkflow == nil {
+		f.t.Helper()
+		f.t.Fatal("unexpected call to GetWorkflow")
+	}
+	return f.getWorkflow(ctx, workflowID, runID)
+}
+
+func (f *fakeTemporal) SignalWorkflow(ctx context.Context, workflowID, runID, signalName string, arg any) error {
+	if f.signalWorkflow == nil {
+		f.t.Helper()
+		f.t.Fatal("unexpected call to SignalWorkflow")
+	}
+	return f.signalWorkflow(ctx, workflowID, runID, signalName, arg)
+}
+
+func (f *fakeTemporal) QueryWorkflow(ctx context.Context, workflowID, runID, queryType string, args ...any) (converter.EncodedValue, error) {
+	if f.queryWorkflow == nil {
+		f.t.Helper()
+		f.t.Fatal("unexpected call to QueryWorkflow")
+	}
+	return f.queryWorkflow(ctx, workflowID, runID, queryType, args...)
+}
+
+func (f *fakeTemporal) DescribeWorkflowExecution(ctx context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+	if f.describe == nil {
+		f.t.Helper()
+		f.t.Fatal("unexpected call to DescribeWorkflowExecution")
+	}
+	return f.describe(ctx, workflowID, runID)
+}
+
+func (f *fakeTemporal) Close() {}
+
+// serviceWith returns a Service backed by fake, with no worker.
+func serviceWith(t *testing.T, fake *fakeTemporal) *Service {
+	t.Helper()
+	fake.t = t
+	return &Service{client: fake}
+}
+
+// fakeRun is a client.WorkflowRun whose result is whatever get writes.
+type fakeRun struct {
+	get func(valuePtr any) error
+}
+
+var _ client.WorkflowRun = fakeRun{}
+
+func (fakeRun) GetID() string                  { return testBillID }
+func (fakeRun) GetRunID() string               { return "run-1" }
+func (fakeRun) GetFirstExecutionRunID() string { return "run-1" }
+
+func (r fakeRun) Get(_ context.Context, valuePtr any) error { return r.get(valuePtr) }
+
+func (r fakeRun) GetWithOptions(_ context.Context, valuePtr any, _ client.WorkflowRunGetOptions) error {
+	return r.get(valuePtr)
+}
+
+// encodedState is a converter.EncodedValue over an already-decoded BillState,
+// so a test can hand queryBill live state without going through payload
+// serialisation.
+type encodedState struct {
+	state workflow.BillState
+}
+
+var _ converter.EncodedValue = encodedState{}
+
+func (encodedState) HasValue() bool { return true }
+
+func (e encodedState) Get(valuePtr any) error {
+	target, ok := valuePtr.(*workflow.BillState)
+	if !ok {
+		return fmt.Errorf("encodedState: cannot decode into %T", valuePtr)
+	}
+	*target = e.state
+	return nil
+}
+
+// openBill is the live state of an ordinary open USD bill.
+func openBill() workflow.BillState {
+	return workflow.BillState{
+		BillID:     testBillID,
+		CustomerID: "cust_42",
+		Currency:   money.USD,
+		Status:     workflow.StatusOpen,
+		LineItems:  []workflow.LineItem{},
+		Total:      money.Zero(money.USD),
+	}
+}
+
+func validItem() *AddLineItemParams {
+	return &AddLineItemParams{
+		Description:      "API calls",
+		AmountMinorUnits: 1999,
+		Currency:         "USD",
+	}
+}
+
+// Every Temporal failure the service can see, and the HTTP code it becomes.
+//
+// The distinction that matters is the last two groups. A workflow that
+// terminated is a permanent state — there is no invoice and there never will be
+// one — so it must not come back as 503, which invites a client to retry
+// forever. Anything genuinely unknown must.
+func TestTemporalErrorMapping(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		err  error
+		want errs.ErrCode
+	}{
+		"unknown workflow":       {serviceerror.NewNotFound("no such execution"), errs.NotFound},
+		"rejected by temporal":   {serviceerror.NewInvalidArgument("bad request"), errs.InvalidArgument},
+		"terminated by hand":     {&temporal.TerminatedError{}, errs.Internal},
+		"cancelled":              {temporal.NewCanceledError(), errs.Internal},
+		"timed out":              {temporal.NewTimeoutError(enums.TIMEOUT_TYPE_START_TO_CLOSE, nil), errs.Internal},
+		"workflow itself failed": {&temporal.WorkflowExecutionError{}, errs.Internal},
+		"frontend unreachable":   {errors.New("connection refused"), errs.Unavailable},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			requireCode(t, temporalError(tt.err, testBillID), tt.want)
+		})
+	}
+}
+
+// A second create for the same customer, currency and period is refused by the
+// Temporal server. The endpoint has to turn that into 409 rather than letting
+// it fall through to the generic 503 mapping.
+func TestCreateBillRejectsADuplicatePeriod(t *testing.T) {
+	t.Parallel()
+
+	svc := serviceWith(t, &fakeTemporal{
+		executeWorkflow: func(context.Context, client.StartWorkflowOptions, any, ...any) (client.WorkflowRun, error) {
+			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
+				"already started", "start-req-1", "run-1")
+		},
+	})
+
+	_, err := svc.CreateBill(context.Background(),
+		&CreateBillParams{CustomerID: "cust_42", Currency: "USD"})
+
+	requireCode(t, err, errs.AlreadyExists)
+	if meta := errs.Meta(err); meta["currency"] != "USD" {
+		t.Errorf("error metadata = %v, want the currency recorded", meta)
+	}
+}
+
+// Requirement 4, the path the API can see: the bill is already sealed when the
+// item arrives, so the query alone is enough to refuse it.
+func TestAddLineItemRejectsASealedBill(t *testing.T) {
+	t.Parallel()
+
+	sealed := openBill()
+	sealed.Status = workflow.StatusClosing
+
+	svc := serviceWith(t, &fakeTemporal{
+		queryWorkflow: func(context.Context, string, string, string, ...any) (converter.EncodedValue, error) {
+			return encodedState{state: sealed}, nil
+		},
+	})
+
+	_, err := svc.AddLineItem(context.Background(), testBillID, validItem())
+	requireCode(t, err, errs.Aborted)
+}
+
+// The race the README documents, and the reason AddLineItem inspects the signal
+// error at all. The bill was open when queried and completed before the signal
+// landed. Temporal reports that as NotFound — the same error an unknown bill
+// gives — and since we have just seen this bill exist, it can only mean it
+// closed underneath us. 409, not 404.
+func TestAddLineItemHandlesABillThatClosesUnderneathIt(t *testing.T) {
+	t.Parallel()
+
+	svc := serviceWith(t, &fakeTemporal{
+		queryWorkflow: func(context.Context, string, string, string, ...any) (converter.EncodedValue, error) {
+			return encodedState{state: openBill()}, nil
+		},
+		signalWorkflow: func(context.Context, string, string, string, any) error {
+			return serviceerror.NewNotFound("workflow execution already completed")
+		},
+	})
+
+	_, err := svc.AddLineItem(context.Background(), testBillID, validItem())
+
+	requireCode(t, err, errs.Aborted)
+	if meta := errs.Meta(err); meta["status"] != string(workflow.StatusClosed) {
+		t.Errorf("error metadata = %v, want the bill reported closed", meta)
+	}
+}
+
+// A signal that fails for any other reason is infrastructure, not state: the
+// item was never recorded, so the caller should retry rather than be told the
+// bill is closed.
+func TestAddLineItemReportsAnUnreachableTemporal(t *testing.T) {
+	t.Parallel()
+
+	svc := serviceWith(t, &fakeTemporal{
+		queryWorkflow: func(context.Context, string, string, string, ...any) (converter.EncodedValue, error) {
+			return encodedState{state: openBill()}, nil
+		},
+		signalWorkflow: func(context.Context, string, string, string, any) error {
+			return errors.New("connection refused")
+		},
+	})
+
+	_, err := svc.AddLineItem(context.Background(), testBillID, validItem())
+	requireCode(t, err, errs.Unavailable)
+}
+
+// Closing an already-closed bill is the same request arriving twice, and must
+// return the original invoice rather than an error.
+//
+// This is the NotFound/Describe dance: Temporal reports a signal to a completed
+// workflow and a signal to a workflow that never existed identically, so the
+// endpoint asks Describe which it is. Describe succeeding means the execution
+// exists and is simply finished, and the invoice is still readable.
+func TestCloseBillIsIdempotentOnAnAlreadyClosedBill(t *testing.T) {
+	t.Parallel()
+
+	closedAt := time.Date(2026, 8, 26, 2, 27, 0, 0, time.UTC)
+	sealed := openBill()
+	sealed.Status = workflow.StatusClosed
+	sealed.CloseReason = workflow.CloseReasonManual
+	sealed.ClosedAt = &closedAt
+	sealed.Total = money.Money{Amount: 2150, Currency: money.USD}
+
+	var describeCalls int
+	svc := serviceWith(t, &fakeTemporal{
+		signalWorkflow: func(context.Context, string, string, string, any) error {
+			return serviceerror.NewNotFound("workflow execution already completed")
+		},
+		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+			describeCalls++
+			return &workflowservice.DescribeWorkflowExecutionResponse{
+				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
+					Status: enums.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+				},
+			}, nil
+		},
+		getWorkflow: func(context.Context, string, string) client.WorkflowRun {
+			return fakeRun{get: func(valuePtr any) error {
+				inv, ok := valuePtr.(*workflow.Invoice)
+				if !ok {
+					return fmt.Errorf("unexpected result target %T", valuePtr)
+				}
+				*inv = workflow.Invoice{
+					Bill:   sealed,
+					Charge: workflow.ChargeResult{Status: workflow.ChargeSucceeded, Reference: "ch_test"},
+				}
+				return nil
+			}}
+		},
+	})
+
+	resp, err := svc.CloseBill(context.Background(), testBillID)
+	if err != nil {
+		t.Fatalf("CloseBill: %v", err)
+	}
+
+	if describeCalls != 1 {
+		t.Errorf("Describe called %d times, want exactly 1 to disambiguate the NotFound", describeCalls)
+	}
+	if got := resp.Invoice.Bill.Total.MinorUnits; got != 2150 {
+		t.Errorf("total = %d, want the original invoice's 2150", got)
+	}
+	if resp.Invoice.Charge.Status != string(workflow.ChargeSucceeded) {
+		t.Errorf("charge = %q, want the original outcome", resp.Invoice.Charge.Status)
+	}
+}
+
+// The other half of the same dance. Describe also failing with NotFound means
+// the bill genuinely does not exist, which is a 404 rather than a successful
+// idempotent close.
+func TestCloseBillReportsAnUnknownBill(t *testing.T) {
+	t.Parallel()
+
+	svc := serviceWith(t, &fakeTemporal{
+		signalWorkflow: func(context.Context, string, string, string, any) error {
+			return serviceerror.NewNotFound("no such execution")
+		},
+		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+			return nil, serviceerror.NewNotFound("no such execution")
+		},
+	})
+
+	_, err := svc.CloseBill(context.Background(), testBillID)
+	requireCode(t, err, errs.NotFound)
+}
+
+// A bill whose workflow was terminated or timed out has no invoice and never
+// will. Reporting it as open or closed would both be untrue, so the endpoint
+// says so plainly rather than inventing a state.
+func TestGetBillRefusesAWorkflowInAnUnexpectedState(t *testing.T) {
+	t.Parallel()
+
+	svc := serviceWith(t, &fakeTemporal{
+		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+			return &workflowservice.DescribeWorkflowExecutionResponse{
+				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
+					Status: enums.WORKFLOW_EXECUTION_STATUS_TERMINATED,
+				},
+			}, nil
+		},
+	})
+
+	// A bill id the projection has never seen, so GetBill falls through to
+	// Temporal rather than serving a stored invoice.
+	_, err := svc.GetBill(context.Background(), "bill::cust_terminated::USD::2026-08")
+
+	requireCode(t, err, errs.Internal)
+	if meta := errs.Meta(err); meta["workflow_status"] == "" {
+		t.Errorf("error metadata = %v, want the workflow status recorded", meta)
+	}
+}
+
+// An open bill is read live from the workflow's query handler, not from the
+// projection, so the figures a caller sees are the ones the workflow holds.
+func TestGetBillReadsAnOpenBillFromTheWorkflow(t *testing.T) {
+	t.Parallel()
+
+	live := openBill()
+	live.BillID = "bill::cust_live::USD::2026-08"
+	live.Total = money.Money{Amount: 1999, Currency: money.USD}
+	live.LineItems = []workflow.LineItem{{
+		ID:          "item-1",
+		Description: "API calls",
+		Amount:      money.Money{Amount: 1999, Currency: money.USD},
+	}}
+
+	svc := serviceWith(t, &fakeTemporal{
+		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+			return &workflowservice.DescribeWorkflowExecutionResponse{
+				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
+					Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
+				},
+			}, nil
+		},
+		queryWorkflow: func(context.Context, string, string, string, ...any) (converter.EncodedValue, error) {
+			return encodedState{state: live}, nil
+		},
+	})
+
+	resp, err := svc.GetBill(context.Background(), live.BillID)
+	if err != nil {
+		t.Fatalf("GetBill: %v", err)
+	}
+
+	if resp.Bill.Status != string(workflow.StatusOpen) {
+		t.Errorf("status = %q, want open", resp.Bill.Status)
+	}
+	if resp.Bill.Total.Display != "19.99" {
+		t.Errorf("total = %q, want the live 19.99", resp.Bill.Total.Display)
+	}
+	if len(resp.Bill.LineItems) != 1 {
+		t.Errorf("line items = %d, want 1", len(resp.Bill.LineItems))
+	}
+	if resp.Charge != nil {
+		t.Errorf("charge = %+v, want none on an open bill", resp.Charge)
+	}
+}
