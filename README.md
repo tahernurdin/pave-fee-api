@@ -571,10 +571,56 @@ bill instead of reporting the zero the row still carries.
 a Temporal cluster must not poll each other's tasks, and locally it stops a worker started by
 `encore test` from stealing work from `encore run`.
 
-**Continue-as-new is the answer at scale, and is out of scope.** Workflow history is bounded — Temporal suggests
-continuing as new around 10k events and hard-limits at roughly 50k. A monthly bill with a few thousand line items sits well inside
-that. A workflow accruing per-API-call fees would not, and the fix is to periodically
-`ContinueAsNew` with the running total and a compacted item list carried forward.
+**Continue-as-new is the answer at scale, and is out of scope here.**
+
+Temporal never stores the workflow's variables. `LineItems` and `Total` live only in worker memory;
+what the server keeps is the **list of events**, and state is rebuilt by replaying them from event 1.
+That is exactly what makes a bill durable — any worker can pick one up and reconstruct it — but it
+means a bill's history is append-only and only ever grows.
+
+Each line item costs four events. From
+[`testdata/manual_close.json`](billing/workflow/testdata/manual_close.json), events 13–16 are one
+`POST /bills/:id/items`:
+
+```
+13  WORKFLOW_EXECUTION_SIGNALED     the item arrives
+14  WORKFLOW_TASK_SCHEDULED         a worker is told there is work
+15  WORKFLOW_TASK_STARTED           one picks it up
+16  WORKFLOW_TASK_COMPLETED         applyLineItem has run
+```
+
+Items arriving in a burst share a workflow task, so the amortised cost falls toward one event each,
+but four is the worst case and the honest one to plan against. Temporal suggests continuing as new
+around 10k events and hard-limits near 50k:
+
+| | Events | Line items, at four each |
+|---|---|---|
+| Suggested | 10,000 | ~2,500 |
+| Hard limit | 50,000 | ~12,500 |
+
+A monthly bill with a few thousand fees sits comfortably inside that. A workflow accruing a fee per
+API call does not, and the hard limit is not a slowdown — Temporal **terminates** the execution. That
+is worse here than it sounds: a terminated workflow never runs its closing `PersistBill`, so the bill
+would be stranded `open` in the projection with every line item gone.
+
+The fix is to periodically `ContinueAsNew`: the workflow ends its current *run* and immediately starts
+a fresh run of itself — same workflow id, so `bill::cust_42::USD::2026-08` is still the same bill, but
+a new run id and an empty history. One run of 40,000 events becomes a chain of runs of a few thousand.
+
+The catch is what gets carried forward, because that input becomes event 1 of the new history: pass
+all 12,000 items along and you have re-inflated it immediately. So you carry the running total — one
+integer — and a compacted list, recent items or per-day rollups, which means **the detail you drop has
+to live somewhere else**.
+
+That somewhere now exists. The projection is the right home for it: flush accrued items to Postgres,
+then continue as new carrying only the total. Before there was a database there was nowhere to put
+them, and compaction would have meant genuinely losing line items. It would still need `PersistBill`
+writing per batch rather than only at open and close. A new run also starts on current workflow code
+with no history to replay, which makes continue-as-new a natural version boundary — see below.
+
+None of this is built, because a monthly bill is two orders of magnitude from the limit, and
+segmenting history you will never fill is speculative complexity. The limit is recorded because it is
+the first thing that breaks if this service is ever pointed at per-request billing.
 
 ### Evolving the workflow
 
