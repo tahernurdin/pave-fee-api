@@ -90,6 +90,18 @@ func updatesWith(result updateResult) func(context.Context, client.UpdateWorkflo
 	}
 }
 
+// describedAs wires the fake to report one execution status for any Describe.
+//
+// The status is the bill's state as the write paths read it, so it is the field
+// worth writing out per test; the response wrapping it never varies.
+func describedAs(status enums.WorkflowExecutionStatus) func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+	return func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+		return &workflowservice.DescribeWorkflowExecutionResponse{
+			WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{Status: status},
+		}, nil
+	}
+}
+
 var _ temporalClient = (*fakeTemporal)(nil)
 
 func (f *fakeTemporal) ExecuteWorkflow(ctx context.Context, opts client.StartWorkflowOptions, wf any, args ...any) (client.WorkflowRun, error) {
@@ -472,7 +484,7 @@ func TestAddLineItemRejectsASealedBill(t *testing.T) {
 // The other way a closed bill refuses an add, and the one no validator can
 // report: the workflow has *completed*, so there is nothing left to run one and
 // Temporal answers NotFound — the same error an unknown bill gives. Describe
-// tells them apart, and a bill that exists can only mean it closed. 409, not
+// tells them apart, and a *completed* execution is what closure means. 409, not
 // 404.
 func TestAddLineItemRejectsACompletedBill(t *testing.T) {
 	t.Parallel()
@@ -481,9 +493,7 @@ func TestAddLineItemRejectsACompletedBill(t *testing.T) {
 		updateWorkflow: func(context.Context, client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error) {
 			return nil, serviceerror.NewNotFound("workflow execution already completed")
 		},
-		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
-			return &workflowservice.DescribeWorkflowExecutionResponse{}, nil
-		},
+		describe: describedAs(enums.WORKFLOW_EXECUTION_STATUS_COMPLETED),
 	})
 
 	_, err := svc.AddLineItem(context.Background(), testBillID, validItem())
@@ -492,6 +502,55 @@ func TestAddLineItemRejectsACompletedBill(t *testing.T) {
 	if meta := errs.Meta(err); meta["status"] != string(workflow.StatusClosed) {
 		t.Errorf("error metadata = %v, want the bill reported closed", meta)
 	}
+}
+
+// A terminated bill is not a closed one, and the difference is the whole of
+// what this branch has to get right. Closed means invoiced and immutable;
+// terminated means no invoice was ever produced and the month is re-creatable —
+// CreateBill will open a replacement, which is what ALLOW_DUPLICATE_FAILED_ONLY
+// is for. Answering 409 "closed and can no longer accept line items" would tell
+// the caller to stop doing the one thing that would get the fee billed.
+//
+// It is also the answer GetBill and CloseBill already give for this execution,
+// so the three endpoints stop describing one dead bill three different ways.
+func TestAddLineItemReportsABillThatEndedWithoutAnInvoice(t *testing.T) {
+	t.Parallel()
+
+	svc := serviceWith(t, &fakeTemporal{
+		updateWorkflow: func(context.Context, client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error) {
+			return nil, serviceerror.NewNotFound("workflow execution already completed")
+		},
+		describe: describedAs(enums.WORKFLOW_EXECUTION_STATUS_TERMINATED),
+	})
+
+	_, err := svc.AddLineItem(context.Background(), testBillID, validItem())
+
+	requireCode(t, err, errs.Internal)
+	if meta := errs.Meta(err); meta["workflow_status"] == "" {
+		t.Errorf("error metadata = %v, want the workflow status recorded", meta)
+	}
+	if msg := err.Error(); strings.Contains(msg, "no longer accept line items") {
+		t.Errorf("error = %q, want a terminated bill not reported as closed", msg)
+	}
+}
+
+// The race that terminated state opens up: the run the update was aimed at had
+// ended, and a replacement create opened a new one for the same id before
+// Describe was asked. The item is not on the bill that is open now, and
+// re-sending it would put it there, so the caller is told to retry rather than
+// that the bill is closed or dead.
+func TestAddLineItemReportsABillReopenedMidRequest(t *testing.T) {
+	t.Parallel()
+
+	svc := serviceWith(t, &fakeTemporal{
+		updateWorkflow: func(context.Context, client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error) {
+			return nil, serviceerror.NewNotFound("workflow execution already completed")
+		},
+		describe: describedAs(enums.WORKFLOW_EXECUTION_STATUS_RUNNING),
+	})
+
+	_, err := svc.AddLineItem(context.Background(), testBillID, validItem())
+	requireCode(t, err, errs.Unavailable)
 }
 
 // A bill that genuinely does not exist must stay a 404, so the Describe above
@@ -874,13 +933,7 @@ func TestCloseBillRefusesABillThatEndedWithoutAnInvoice(t *testing.T) {
 	t.Parallel()
 
 	svc := serviceWith(t, &fakeTemporal{
-		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
-			return &workflowservice.DescribeWorkflowExecutionResponse{
-				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
-					Status: enums.WORKFLOW_EXECUTION_STATUS_TERMINATED,
-				},
-			}, nil
-		},
+		describe: describedAs(enums.WORKFLOW_EXECUTION_STATUS_TERMINATED),
 	})
 
 	_, err := svc.CloseBill(context.Background(), testBillID)
@@ -953,13 +1006,7 @@ func TestGetBillRefusesAWorkflowInAnUnexpectedState(t *testing.T) {
 	t.Parallel()
 
 	svc := serviceWith(t, &fakeTemporal{
-		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
-			return &workflowservice.DescribeWorkflowExecutionResponse{
-				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
-					Status: enums.WORKFLOW_EXECUTION_STATUS_TERMINATED,
-				},
-			}, nil
-		},
+		describe: describedAs(enums.WORKFLOW_EXECUTION_STATUS_TERMINATED),
 	})
 
 	// A bill id the projection has never seen, so GetBill falls through to
@@ -987,13 +1034,7 @@ func TestGetBillReadsAnOpenBillFromTheWorkflow(t *testing.T) {
 	}}
 
 	svc := serviceWith(t, &fakeTemporal{
-		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
-			return &workflowservice.DescribeWorkflowExecutionResponse{
-				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
-					Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
-				},
-			}, nil
-		},
+		describe: describedAs(enums.WORKFLOW_EXECUTION_STATUS_RUNNING),
 		queryWorkflow: func(context.Context, string, string, string, ...any) (converter.EncodedValue, error) {
 			return encodedState{state: live}, nil
 		},

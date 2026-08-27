@@ -205,6 +205,7 @@ Errors use Encore's [`errs`](https://encore.dev/docs/go/primitives/api-errors) p
 | Line item with no idempotency key | `invalid_argument` | 400 |
 | Malformed bill id, bad currency, bad page size or period range | `invalid_argument` | 400 |
 | Unknown bill | `not_found` | 404 |
+| Bill ended without an invoice — terminated, cancelled, timed out or failed. Not the same as closed: no charge was made, and the month can be created again | `internal` | 500 |
 | Temporal unreachable | `unavailable` | 503 |
 | The projection cannot be read, and Temporal cannot answer either | `internal` | 500 |
 

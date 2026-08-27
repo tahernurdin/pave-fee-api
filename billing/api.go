@@ -189,11 +189,12 @@ func (s *Service) GetBill(ctx context.Context, id string) (*GetBillResponse, err
 // there never will be one, and pretending otherwise would be worse than saying
 // so plainly.
 //
-// GetBill and CloseBill both switch on an execution status and both reach this
-// conclusion from the same input, so they say it in one place rather than two
-// that can drift. temporalError phrases the same news the same way for the
-// third route to it — waiting on the result of a run that ended this way — so a
-// dead bill reads identically however the caller finds out.
+// GetBill, CloseBill and a refused add all switch on an execution status and
+// all reach this conclusion from the same input, so they say it in one place
+// rather than three that can drift. temporalError phrases the same news the
+// same way for the fourth route to it — waiting on the result of a run that
+// ended this way — so a dead bill reads identically however the caller finds
+// out.
 func endedWithoutInvoice(billID string, status enums.WorkflowExecutionStatus) error {
 	return errs.B().Code(errs.Internal).
 		Meta("bill_id", billID, "workflow_status", status.String()).
@@ -484,13 +485,38 @@ func (s *Service) addLineItemError(ctx context.Context, err error, billID string
 	// that never existed — NotFound. Describe tells the two apart. This is the
 	// same dance CloseBill does, and it costs a round trip only on the error
 	// path.
+	//
+	// What Describe answers with decides it, not the bare fact that it answered:
+	// an execution existing is not the same as a bill being closed. Closed means
+	// COMPLETED — an invoice was produced and the bill is immutable, which is
+	// what the 409 asserts. A run that was terminated or timed out produced no
+	// invoice and left the month re-creatable, which is the whole point of
+	// ALLOW_DUPLICATE_FAILED_ONLY above, so calling that one closed would be a
+	// lie the caller could act on: it would stop retrying and stop re-creating,
+	// which is the one thing that would actually get the fee billed. It gets the
+	// answer GetBill and CloseBill give for the same execution instead.
 	var notFound *serviceerror.NotFound
 	if errors.As(err, &notFound) {
-		if _, describeErr := s.client.DescribeWorkflowExecution(ctx, billID, ""); describeErr == nil {
-			return errs.B().Code(errs.Aborted).
-				Meta("bill_id", billID, "status", string(workflow.StatusClosed)).
-				Msgf("bill %q is %s and can no longer accept line items",
-					billID, workflow.StatusClosed).Err()
+		if desc, describeErr := s.client.DescribeWorkflowExecution(ctx, billID, ""); describeErr == nil {
+			switch status := desc.GetWorkflowExecutionInfo().GetStatus(); status {
+			case enums.WORKFLOW_EXECUTION_STATUS_COMPLETED:
+				return errs.B().Code(errs.Aborted).
+					Meta("bill_id", billID, "status", string(workflow.StatusClosed)).
+					Msgf("bill %q is %s and can no longer accept line items",
+						billID, workflow.StatusClosed).Err()
+
+			case enums.WORKFLOW_EXECUTION_STATUS_RUNNING:
+				// A run is serving this id again, having not been when the update
+				// was refused: a replacement create landed in between, which only
+				// a run that ended without an invoice permits. The item is not on
+				// the bill that is open now, and sending it again would put it
+				// there, so this is a retry rather than a refusal.
+				return errs.B().Code(errs.Unavailable).Meta("bill_id", billID).
+					Msgf("bill %q was reopened while the item was being added", billID).Err()
+
+			default:
+				return endedWithoutInvoice(billID, status)
+			}
 		}
 	}
 
