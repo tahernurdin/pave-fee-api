@@ -209,6 +209,10 @@ func endedWithoutInvoice(billID string, status enums.WorkflowExecutionStatus) er
 // rather than guessed at from a reading taken beforehand — and the response
 // carries the line item as the bill now holds it.
 //
+// Like a close, an add reaches only the month in progress, and needs the bound
+// for the same reason: the id arrives in the path, so without one it can name
+// any month that ever existed.
+//
 // id is required, and is what makes retries safe. It travels as the update's
 // own id, so a retried add is recognised by the Temporal server before the
 // workflow ever sees it and answered with the first update's result: the repeat
@@ -226,8 +230,20 @@ func (s *Service) AddLineItem(ctx context.Context, id string, params *AddLineIte
 	// it. That is what retires the query this endpoint used to make: the only
 	// bill fact it needed was already in the path parameter, and a query — unlike
 	// an update — cannot be answered at all unless a worker is polling.
-	_, currency, _, err := ParseBillID(id)
+	_, currency, period, err := ParseBillID(id)
 	if err != nil {
+		return nil, err
+	}
+
+	// The period is in that id too, and only the month in progress can accept an
+	// item. A bill for an earlier month was closed by its period-end timer, so an
+	// add aimed at one is refused either way — but left to Temporal the refusal
+	// changes with time rather than with the request: 409 for as long as the
+	// execution record survives, then 404 once retention takes it away, the
+	// second of those contradicting the GET that still serves that bill from the
+	// projection. Deciding it here instead, from the id and the clock before any
+	// I/O, makes it one answer that names the period and points at the bill.
+	if err := EnsureCurrentPeriod(id, period, time.Now()); err != nil {
 		return nil, err
 	}
 
@@ -482,9 +498,11 @@ func (s *Service) addLineItemError(ctx context.Context, err error, billID string
 	// The other way a closed bill refuses an add, and the one the workflow never
 	// sees: once it has *completed* there is nothing left to run a validator, so
 	// Temporal reports the update the same way it reports an update to a bill
-	// that never existed — NotFound. Describe tells the two apart. This is the
-	// same dance CloseBill does, and it costs a round trip only on the error
-	// path.
+	// that never existed — NotFound. Describe tells the two apart: the same
+	// question GetBill and CloseBill lead with, asked here only on the error
+	// path, and against a bill the period bound has already pinned to the month
+	// in progress — so the record it reads is one Temporal is certain to still
+	// hold.
 	//
 	// What Describe answers with decides it, not the bare fact that it answered:
 	// an execution existing is not the same as a bill being closed. Closed means

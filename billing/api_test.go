@@ -36,9 +36,10 @@ import (
 
 // testBillID is the bill a create would open right now.
 //
-// It is derived from the clock rather than written out, because CloseBill
-// refuses any period but the month in progress: a literal id would pass for the
-// month it was written in and start failing the next one.
+// It is derived from the clock rather than written out, because both endpoints
+// that take an id from the URL refuse any period but the month in progress: a
+// literal id would pass for the month it was written in and start failing the
+// next one.
 var testBillID = BillID("cust_42", money.USD, monthStart(time.Now()))
 
 // fakeTemporal implements temporalClient with a function per method. A test
@@ -461,6 +462,53 @@ func TestCreateBillReopensAMonthWhoseRunDiedUnsealed(t *testing.T) {
 	if got := started.WorkflowIDConflictPolicy; got != enums.WORKFLOW_ID_CONFLICT_POLICY_FAIL {
 		t.Errorf("conflict policy = %v, want FAIL so a bill that is still running is refused", got)
 	}
+}
+
+// An add aimed at a month that has ended is refused before Temporal is asked —
+// the same bound CloseBill has, and the last write path to get it.
+//
+// What it buys here is one answer instead of two. That bill was closed by its
+// period-end timer, so the add was always going to be refused; left to Temporal
+// the refusal *changes with time* — 409 while the execution record survives,
+// then 404 once retention purges it — for a request that never changed, and the
+// 404 contradicts GET /bills/:id, which goes on serving that bill from the
+// projection long after Temporal has forgotten it.
+//
+// The fake has no methods wired, so this passes only if the refusal reached no
+// Temporal call at all: the period and the clock decide it.
+func TestAddLineItemRefusesAPeriodThatHasEnded(t *testing.T) {
+	t.Parallel()
+
+	lastMonth := monthStart(time.Now()).AddDate(0, -1, 0)
+	billID := BillID("cust_42", money.USD, lastMonth)
+
+	svc := serviceWith(t, &fakeTemporal{})
+
+	_, err := svc.AddLineItem(context.Background(), billID, validItem())
+
+	// 409, as for a close: the request is well-formed and the caller is
+	// permitted, but the month it names is over.
+	requireCode(t, err, errs.Aborted)
+
+	// And it says where the bill is, or the caller retries the add.
+	if msg := err.Error(); !strings.Contains(msg, "GET /bills/"+billID) {
+		t.Errorf("error = %q, want it to point at the endpoint that serves the bill", msg)
+	}
+}
+
+// An add for a month that has not started is malformed rather than conflicting,
+// for the same reason a close is: the period is derived from the clock at create
+// time, so no such bill can exist to accrue onto.
+func TestAddLineItemRefusesAPeriodThatHasNotStarted(t *testing.T) {
+	t.Parallel()
+
+	nextMonth := monthStart(time.Now()).AddDate(0, 1, 0)
+	billID := BillID("cust_42", money.USD, nextMonth)
+
+	svc := serviceWith(t, &fakeTemporal{})
+
+	_, err := svc.AddLineItem(context.Background(), billID, validItem())
+	requireCode(t, err, errs.InvalidArgument)
 }
 
 // Requirement 4, as the bill itself reports it: sealed and still collecting, so

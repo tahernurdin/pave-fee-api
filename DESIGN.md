@@ -184,6 +184,14 @@ it. Without `seen` the signal path has no dedupe at all. The service test pins t
 carries the key from the payload as its id) and the workflow test pins the second (three adds, three
 update ids, one item on the bill).
 
+**`POST /bills/:id/items` reaches only the month in progress**, the same `EnsureCurrentPeriod` bound
+the close has and for the same reason: the bill's period is in an id that arrives in the URL. An add
+naming an earlier month is a 409 decided from the id and the clock, before Temporal is asked. That
+bill was closed by its period-end timer, so the add was never going to land; what the bound changes
+is that it is now the *same* refusal however long ago the month ended, rather than a 409 that turns
+into a 404 the day Temporal's retention lapses — and a 404 would contradict `GET /bills/:id`, which
+still has the bill. See [Design decisions](#design-decisions).
+
 **`POST /bills/:id/close` is idempotent within the period it can address.** Closing an already-closed
 bill is the same request arriving twice, not an error, and returns the invoice produced the first
 time. Once the month has ended the bill has been closed by the period-end timer and the endpoint
@@ -372,10 +380,18 @@ while a fatal check would be wrong for every path, and because locally it is sho
 the dev server retains for 24 hours, so the same check doubles as the warning that re-running a month
 under the same `customer_id` can open and charge a second bill.
 
-`CloseBill` gets the same bound the same way, but it has to be given one: its id arrives in the URL,
-so without help it can name any month that ever existed. `EnsureCurrentPeriod` supplies it — a close
+**The other two write paths have to be given that bound, because their id arrives in the URL** and so
+can name any month that ever existed. `EnsureCurrentPeriod` supplies it to both: a close or an add
 aimed at an ended period is a 409 pointing at `GET /bills/:id`, decided from the id and the clock
-before any I/O. That is what lets both write paths consult Temporal alone.
+before any I/O. That is what lets every write path consult Temporal alone.
+
+Bounding the add is also what makes its answer *stable*, which is a second thing the bound is good
+for. An add to a past month was always going to be refused — the period-end timer closed that bill —
+but left to Temporal the refusal changes with time rather than with the request: 409 while the
+execution record survives, then 404 once retention purges it. One unchanging request would get two
+answers depending on when it was sent, and the second of them contradicts `GET /bills/:id`, which
+goes on serving that bill from the projection long after Temporal has forgotten it. The bound gives
+one answer that names the period instead.
 
 **The reuse policy is `ALLOW_DUPLICATE_FAILED_ONLY`, not `REJECT_DUPLICATE`.** They differ on exactly
 one thing: a run that closed *without* completing. Every bill that closes normally completes — the
@@ -478,7 +494,7 @@ evidence of absence; it is evidence nobody looked, and a 404 is an answer the ca
 a read model that gates a write is a read model in name only — it also meant creates and closes
 returned 500 while Postgres was unreachable, for a question Temporal could answer. Both reads are
 gone: the reuse and conflict policies arbitrate a create, an execution status arbitrates a close, and
-`EnsureCurrentPeriod` bounds the close to a month whose record is certain to still exist.
+`EnsureCurrentPeriod` bounds the close and the add to a month whose record is certain to still exist.
 What the invoice column still enforces, it enforces as a **write** — the write-once guard in
 `billstore.Upsert` — which is the store defending its own invariant rather than an endpoint asking it
 for permission.
@@ -680,7 +696,9 @@ wired, so leaving `queryWorkflow` unset is what pins "adding an item does not re
 The same trick, run the other way round, pins the write paths keeping clear of Postgres —
 `TestCreateBillDoesNotConsultTheProjection` and `TestCloseBillDoesNotConsultTheProjection` seed a
 sealed row under the very id being written and then require the endpoint to reach Temporal anyway. A
-reintroduced read-before-write fails by name rather than as a latency regression nobody measures.
+reintroduced read-before-write fails by name rather than as a latency regression nobody measures. The
+period-bound tests take it furthest: the fake has *nothing* wired and the projection is never seeded,
+so a close or an add aimed at a past month passes only by touching neither store.
 
 `unreadableBill` is tested as a function rather than through an endpoint, because the interesting
 input — a projection read that failed — is the one thing the fake Temporal client cannot produce. The
@@ -802,6 +820,9 @@ the `SET` list each fail these tests by name.
   For a bill closed by the period-end timer this costs nothing — there was never anything to do — but
   a caller retrying a close across a month boundary gets an error where it once got a 200. The error
   names the period and points at `GET /bills/:id`, which still serves the invoice.
+  `POST /bills/:id/items` is bounded the same way and gives up nothing for it: an add to a month
+  already over was refused before, just with an answer that drifted from 409 to 404 as retention
+  lapsed.
 - **`GET /bills` needs Postgres and has no fallback**, since a listing is the one thing only the
   projection can serve. `GET /bills/:id` is unaffected — it falls through to the workflow, so every
   bill currently accruing stays readable — and the write paths no longer read the projection at all,

@@ -210,7 +210,7 @@ Errors use Encore's [`errs`](https://encore.dev/docs/go/primitives/api-errors) p
 |---|---|---|
 | Bill already exists for that customer, currency and period | `already_exists` | 409 |
 | Bill for that period is already closed, and a billed period does not reopen | `already_exists` | 409 |
-| Closing a bill whose period has ended — read it with `GET /bills/:id` | `aborted` | 409 |
+| Closing a bill, or adding to one, whose period has ended — read it with `GET /bills/:id` | `aborted` | 409 |
 | Line item on a closed bill | `aborted` | 409 |
 | Line item id already on the bill, sent by a route that bypasses the replay below | `already_exists` | 409 |
 | Currency does not match the bill | `invalid_argument` | 400 |
@@ -270,6 +270,12 @@ never asked to move money the other way. See [Known limitations](#known-limitati
 Adding an item is a Temporal **Update**, not a signal: the workflow's own validator accepts or
 refuses it and the handler's return value comes back on the same call, so the response is written
 after the item is on the bill. See [DESIGN.md § API semantics](DESIGN.md#api-semantics).
+
+Like a close, an add reaches only the **month in progress** — the bill's period is in its id, and an
+id naming an earlier month is `409 aborted` decided from the id and the clock, before Temporal is
+asked. That bill was closed by its period-end timer, so the add was never going to land; the bound is
+what makes the refusal the same one however long ago the month ended, instead of a 409 that becomes a
+404 once Temporal's retention lapses on a bill `GET /bills/:id` still serves.
 
 ## Walkthrough
 
@@ -452,7 +458,8 @@ Encore and run under plain `go test` too.
   error-to-HTTP-code table. The write paths are pinned as *not* reading the projection: a sealed row
   is seeded under the id being created or closed, and the endpoint has to reach Temporal anyway. A
   month whose run died unsealed starting again under the same id is pinned too, along with the period
-  bound that refuses a close aimed at a month already over. The startup retention check is pinned to
+  bound that refuses a close — or an add — aimed at a month already over, with no method wired on the
+  fake, so the refusal is proved to have cost no I/O. The startup retention check is pinned to
   tell three cases apart: a namespace that retains for a day, one that retains for ninety, and one
   that reports no retention at all — the last is unread, not short, and must not be reported as zero.
 - **`billstore`** — against real Postgres, one `et.NewTestDatabase()` per test: the `ON CONFLICT`
@@ -519,7 +526,7 @@ The sharpest ones; the full list with reasoning is in
 | 2 | Add a line item to an open bill | `POST /bills/:id/items` → `add-line-item` update |
 | 3a | Closing indicates the total charged | `Invoice.bill.total`, maintained incrementally as items accrue |
 | 3b | Closing indicates all line items charged | `Invoice.bill.line_items` |
-| 4 | Reject line items once closed | Workflow completes on close, so the update fails → 409; and while it is closing, the update's validator refuses it → 409 |
+| 4 | Reject line items once closed | Workflow completes on close, so the update fails → 409; while it is closing, the update's validator refuses it → 409; and once the month itself is over, the period bound refuses it before Temporal is asked → 409 |
 | 5 | Query open and closed bills | `GET /bills/:id` (projection for closed, query handler for open), `GET /bills` (projection) |
 | 6 | Handle GEL and USD | `money`, one currency per bill, enforced at the API and again in the workflow |
 | — | Use Encore and a local Temporal | Encore service + Temporal CLI dev server |

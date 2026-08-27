@@ -125,20 +125,25 @@ func ParseBillID(billID string) (customerID string, currency money.Currency, per
 // progress. period is the YYYY-MM half of the bill id, as ParseBillID returns
 // it, so this costs a string compare and no I/O at all.
 //
-// It is what bounds CloseBill's id space to the size of CreateBill's. A create
-// derives its period from the clock and so can only ever address the current
-// month; a close takes its id from the path and, without this, can name any
-// month that ever existed. That difference is the whole reason the two
-// endpoints needed different reasoning about a bill Temporal has forgotten:
-// with both pinned to the month in progress, every bill either can address is
-// at most a month old and therefore still inside the retention window.
+// It is what bounds the write paths that take their id from the URL — CloseBill
+// and AddLineItem — to the id space CreateBill has for free. A create derives
+// its period from the clock and so can only ever address the current month; the
+// other two are handed an id and, without this, can name any month that ever
+// existed. That difference is the whole reason those endpoints needed different
+// reasoning about a bill Temporal has forgotten: with all three pinned to the
+// month in progress, every bill any of them can address is at most a month old
+// and therefore still inside the retention window. It is also what makes their
+// answers stable — an unbounded endpoint answers a bill Temporal remembers and
+// a bill it has purged differently, which turns one unchanging request into two
+// answers depending on when it is sent.
 //
 // The refusals differ because the two mistakes differ. A period that has ended
 // is a conflict with the bill's state — the period-end timer has already closed
 // it, or is closing it now — so it is 409, and the message points at the
-// endpoint that does have the invoice. A period that has not started is a
-// malformed request: no such bill can exist yet, because the period is taken
-// from the clock at create time and never from the caller.
+// endpoint that does have the bill, which is the same place for a refused close
+// and a refused add. A period that has not started is a malformed request: no
+// such bill can exist yet, because the period is taken from the clock at create
+// time and never from the caller.
 //
 // Months compare as strings because periodLayout is zero-padded, which is the
 // same property the projection's period filters rely on.
