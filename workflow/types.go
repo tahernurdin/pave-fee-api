@@ -3,6 +3,7 @@ package workflow
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"encore.app/money"
@@ -177,17 +178,40 @@ func (in BillInput) validate() error {
 	return nil
 }
 
+// Bounds on the client-supplied parts of a line item.
+//
+// They live here, in the package that owns the bill's invariants, rather than
+// in the API layer that first meets them, because the thing they protect is the
+// workflow. A bill's history is append-only and finite, so an unbounded
+// description or idempotency key is what eventually pushes a bill past
+// Temporal's history limit and gets it terminated — and an add sent straight to
+// Temporal with the CLI never passes through the API at all. A bound enforced
+// only at the edge is not a bound on the thing at risk.
+const (
+	// MaxDescriptionLen bounds a line item's description, in bytes.
+	MaxDescriptionLen = 512
+	// MaxItemIDLen bounds the idempotency key, in bytes.
+	MaxItemIDLen = 128
+)
+
+// ItemIDPattern bounds the shape of an idempotency key. It is deliberately
+// permissive about form — a UUID, a ULID and an upstream invoice reference all
+// pass — but not about size or whitespace.
+var ItemIDPattern = regexp.MustCompile(
+	fmt.Sprintf(`^[A-Za-z0-9._:@/-]{1,%d}$`, MaxItemIDLen))
+
 // AddLineItemRequest is the add-line-item payload, for both the signal and the
 // update.
 //
-// ID is a required idempotency key. Delivery is at-least-once on either
-// transport, so the same add can arrive twice; the workflow dedupes on this
-// field alone and never accrues the same key twice. Over the update the repeat
-// is refused so the caller learns of it; over the signal, where there is nobody
-// to answer, it is logged and dropped.
+// ID is a required idempotency key, and required of every caller: delivery is
+// at-least-once on either transport, so the same add can arrive twice, and the
+// workflow dedupes on this field alone. Over the update the repeat is refused so
+// the caller learns of it; over the signal, where there is nobody to answer, it
+// is logged and dropped.
 //
-// The API generates an ID when the client does not supply one, which keeps the
-// workflow free of non-deterministic ID generation.
+// The key is never generated on the caller's behalf. A key the server invents
+// is a different key on every retry, which makes a retried fee a second fee —
+// the one mistake in this API that costs a customer money.
 type AddLineItemRequest struct {
 	ID          string      `json:"id"`
 	Description string      `json:"description"`

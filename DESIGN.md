@@ -23,7 +23,9 @@ billing/              the request side
 ├── health.go         WorkerHealth — is anything polling the queue we publish to?
 ├── validate.go       every validation rule, as free functions; AddLineItemParams
 │                     also gets a Validate(), so Encore rejects a malformed item
-│                     before the handler spends a round trip on Temporal
+│                     before the handler spends a round trip on Temporal. The
+│                     size and shape bounds are taken from `workflow`, which
+│                     enforces them too — see Design decisions
 ├── store.go          the projection's database and migrations, the page-token
 │                     codec, and the mapping from stored rows to wire types.
 │                     Reads only — the writer is in the other service
@@ -130,12 +132,33 @@ dispatched to a worker and both go unanswered when none is polling — see
 [Known limitations](#known-limitations). The endpoint needed a live worker before this change too,
 for the query; what went away is a round trip and a race, not a reason to keep workers up.
 
+**The idempotency key is required, not optional.** `id` was once defaulted: omit it and the server
+minted a UUID per call. That reads like a convenience and is actually the one place in this design
+where an invariant was left to client discipline. Every other guarantee here is enforced — bill
+uniqueness by the workflow id, one currency per bill by the id, non-overlapping periods by the clock
+— and this one was documented instead.
+
+The asymmetry is what makes it wrong rather than merely lax. A key the server invents is a *different*
+key on every attempt, so it dedupes nothing: it satisfies the workflow's "ID is required" rule without
+providing the property the rule exists for. And a client that timed out cannot distinguish a lost
+request from a lost response, so retrying is the ordinary case rather than the exceptional one. The
+default therefore turned the most common failure mode into a second fee on a customer's bill, which is
+the only mistake in this API that costs real money. An absent key is now `400 invalid_argument`, and
+the message says what the field is for rather than reciting the character class.
+
 **A repeated item id is `409 already_exists`, the same as a repeated bill.** The workflow dedupes on
 the item id alone, and a key already on the bill is refused rather than quietly returning the item
 accrued the first time — which is exactly what `POST /bills` does for a bill that already exists. One
 rule across the API: if the thing is already there, you are told, not handed a success you have to
 inspect. The message names the amount already on the bill, since a caller retrying after a timeout
 needs to know what it is looking at and Encore's error metadata does not reach the client.
+
+This is the weakest argument in this section, and worth naming as such. Replaying the original
+response — 200 with the item as first accrued — is what an idempotency key means nearly everywhere
+else, and it is strictly more useful to the client that retried: the 409 carries its information in a
+prose string, so a caller cannot recover `added_at` or the accrued amount programmatically. The
+create analogy is doing more work than it can bear, because a create carries no key and an add now
+does. It stands for consistency, not because the case is decisive.
 
 That means **a client retrying after a timeout gets 409, and should read it as "already applied"**
 rather than as failure. `POST /bills` has always imposed that, which is the point of matching it.
@@ -144,8 +167,12 @@ This is the one place where moving to Update changed behaviour rather than just 
 add was a signal there was nobody to answer, so a repeat could only be a 200 and a log line; the
 choice was between two ways of saying nothing. An update can refuse, so it does.
 
-**`POST /bills/:id/close` is idempotent.** Closing an already-closed bill is the same request arriving
-twice, not an error. It returns the invoice produced the first time.
+**`POST /bills/:id/close` is idempotent within the period it can address.** Closing an already-closed
+bill is the same request arriving twice, not an error, and returns the invoice produced the first
+time. Once the month has ended the bill has been closed by the period-end timer and the endpoint
+refuses it outright — a 409 naming the period and pointing at `GET /bills/:id`, which keeps serving
+the invoice for as long as it exists. That bound is deliberate and is what lets the endpoint consult
+Temporal alone; see [Design decisions](#design-decisions).
 
 **And it blocks on collection, deliberately.** The endpoint signals the workflow and then waits on its
 result, which is what lets the invoice be returned inline with no polling and no eventually-consistent
@@ -268,8 +295,9 @@ between the read and the write for the bill to close in. An update collapses the
 own validator decides, before anything reaches history, and the answer comes back on the same call.
 The rules end up in one place, and the race has nowhere to happen.
 
-Closing needs none of that, because its answer already arrives by another route. `CloseBill` signals
-and then blocks on the workflow's *result*, and the result is the invoice — the thing the caller
+Closing needs none of that, because its answer already arrives by another route. `CloseBill` reads the
+execution's status, signals it if it is still running, and then blocks on the workflow's *result* —
+and the result is the invoice — the thing the caller
 actually wants, which no update handler could return any sooner, since it does not exist until the
 charge has been attempted. A signal plus a result read is the natural shape for "end this and tell me
 how it went". Modelling it as an update would mean a handler that blocks through a payment retry
@@ -279,6 +307,24 @@ The challenge also asks for signals specifically — *"before finally signalling
 month has been reached"* — and close is the signal it is describing. Accrual moving to Update is an
 addition on top of that, not a substitution for it: the `add-line-item` signal is still registered
 and still handled, so a bill can be driven entirely by signals from the Temporal CLI.
+
+**The workflow enforces the input bounds, not just the state rules.** `validateLineItem` re-checks
+everything the API checks, and the reason given has always been that an add can be sent straight to
+Temporal with the CLI. That reason was sound and the implementation did not honour it: the status,
+currency, dedupe and overflow rules were re-checked, but the *size and shape* bounds —
+`MaxDescriptionLen`, `MaxItemIDLen`, the id character class, a non-zero amount — lived only in
+`billing/validate.go`.
+
+That is the wrong half to leave at the edge. Those bounds exist because a bill's history is
+append-only and finite: unbounded descriptions are what eventually push a bill past Temporal's
+history cap and get it **terminated**, taking every line item with it. History is the workflow's
+problem, not the endpoint's, so a bound enforced only where it is convenient is not a bound on the
+thing at risk. They now live in the `workflow` package and `billing` takes its constants from there,
+the same way it already takes `PeriodLayout` — one bound, two enforcement points, no drift.
+
+The validator still refuses without normalising. Trimming and case-folding stay in the API layer,
+because a validator that rewrote its input would be one more place the two transports could come to
+disagree.
 
 **Closing completes the workflow.** The alternative is to keep the workflow running forever in a
 `closed` state so it can keep answering queries. Completing is better: it makes "reject items on a
@@ -293,15 +339,21 @@ closed one does. That is the invoice model taken seriously: an issued invoice is
 billed period quietly reopening is what the create path exists to prevent. A fee that genuinely
 lands in the gap belongs on the next period's bill, which is where the next create will put it.
 
-**Two checks refuse that second create, and they are not redundant.** Temporal's
+**Temporal refuses that second create on its own, and the reason it is enough is the id space.**
 `WorkflowIDConflictPolicy: FAIL` arbitrates the race — one create wins the id, concurrent ones get a
-409 — but it can only speak for as long as the execution record exists, and that record is on the
-same retention clock the projection was built to outlive. Once it is purged, a create for that month
-would start a fresh run under the id of a bill that has already been charged, and the new run's close
-would overwrite the sealed invoice. So the durable half of the rule is a projection read at the top
-of `CreateBill`: a row carrying an invoice means the month was billed, and the create is refused
-whatever Temporal still remembers. This is the same lesson as `CloseBill`'s idempotency — a promise
-enforced only against the history lasts only as long as the history.
+409 — and the reuse policy refuses an id whose run completed. Both are enforced against the execution
+record, which sits on the namespace's retention clock, so the question is whether that record is
+still there when a duplicate create could arrive. It always is: a create can only ever address **the
+month in progress**, because the period comes from `time.Now()` and never from the request, so the
+record being consulted is at most a month old. A retention window that outlives a billing period is
+therefore the whole of the requirement, and 90 days against a 31-day period is the assumption this
+design makes. It is the one infrastructure setting the correctness of the create path rests on, and
+it belongs in a deployment checklist rather than in a comment.
+
+`CloseBill` gets the same bound the same way, but it has to be given one: its id arrives in the URL,
+so without help it can name any month that ever existed. `EnsureCurrentPeriod` supplies it — a close
+aimed at an ended period is a 409 pointing at `GET /bills/:id`, decided from the id and the clock
+before any I/O. That is what lets both write paths consult Temporal alone.
 
 **The reuse policy is `ALLOW_DUPLICATE_FAILED_ONLY`, not `REJECT_DUPLICATE`.** They differ on exactly
 one thing: a run that closed *without* completing. Every bill that closes normally completes — the
@@ -315,12 +367,27 @@ converts the one into the other at the moment the operator acts. The history cap
 without an operator. A run that died unsealed wrote no invoice, so nothing it left behind is worth
 protecting, and its open projection row is simply upserted by the run that replaces it.
 
-One window survives, and it is worth naming: the invoice row commits *before* the workflow completes,
-so a terminate landing in that gap leaves a `Terminated` run with a sealed invoice already in
-Postgres. The projection read catches it on the create path — that is the point of doing the check
-there rather than trusting the policy — but a bill driven straight from the Temporal CLI would
-bypass it. Closing that properly means keying the projection by run id, which is the same conclusion
-the sequence-segment discussion below reaches by another route.
+**One window survives the policy, and it is closed in the store rather than on the create path.** The
+invoice row commits *before* the workflow completes, so a terminate landing in that gap leaves a
+`Terminated` run with a sealed, charged invoice already in Postgres. Temporal reports it identically
+to a run terminated *before* it sealed — which is the case that must stay reusable, or an operator
+unwedging a stuck bill burns the customer-month — so the policy cannot tell them apart, and neither
+can any question asked of Temporal. Only the store holding the invoice can.
+
+So that is where the rule lives: `billstore.Upsert` makes the `invoice` column **write-once**. A
+second bill under a reused id closes with an invoice of its own, and the write is refused rather than
+allowed to replace one already charged. Refused *loudly* — an error, not a silent no-op — because the
+persist activity retries without limit, so the second bill parks in `closing` and stays visibly stuck
+until someone looks. The money is already gone by then (the charge precedes the seal), but the
+original invoice survives and the incident announces itself, which is the same trade the retry policy
+makes everywhere else here.
+
+The guard permits an identical rewrite, and has to: activities are at-least-once, a replayed persist
+carries the same input it did the first time, and a store that refused the second attempt would turn
+an ordinary retry into a workflow that can never finish. `bills.invoice = EXCLUDED.invoice` is the
+arm that allows it — jsonb equality, so key order cannot make a retry look like a conflict. Doing
+this by run id instead would be stricter and needs a column; the sequence-segment discussion below
+reaches that conclusion by another route.
 
 If production ever needed a same-month bill after an early close, the change is a sequence segment
 in the id — `bill::cust_42::USD::2026-08::2`, a supplementary invoice for the same period. This
@@ -370,6 +437,31 @@ of record" true while still having a table to query. Two consequences worth nami
 workflow by however long the activity takes, and a workflow terminated from outside never writes its
 closing row, so it stays `open` in the projection. Both are properties every read model has, and both
 are listed under limitations.
+
+**A read model must not become a hard dependency of the read path.** Calling the projection "a read
+model, not a second source of truth" is only true if the service degrades the way that description
+implies, and it did not: every endpoint that touched the table returned 500 the moment Postgres was
+unreachable. For `GET /bills/:id` that was a straight regression — an open bill's figures were never
+in Postgres, they are in the workflow, so a database outage was taking out reads of every bill
+currently accruing in order to protect a row that holds nothing but identity and status.
+
+`GET /bills/:id` now carries the projection's error instead of returning it. It asks Temporal second
+regardless, and the stored error surfaces only if Temporal then reports the bill missing — because
+that is the one case where the two answers cannot be told apart. Temporal forgets a closed bill when
+retention lapses, which is exactly what the projection covers, so "no execution" plus "no read" is not
+evidence of absence; it is evidence nobody looked, and a 404 is an answer the caller would believe.
+
+**The write paths do not touch it at all**, which is what finished the job that sentence started.
+`POST /bills` and `POST /bills/:id/close` once read the projection to decide whether to proceed, and
+a read model that gates a write is a read model in name only — it also meant creates and closes
+returned 500 while Postgres was unreachable, for a question Temporal could answer. Both reads are
+gone: the reuse and conflict policies arbitrate a create, an execution status arbitrates a close, and
+`EnsureCurrentPeriod` bounds the close to a month whose record is certain to still exist.
+What the invoice column still enforces, it enforces as a **write** — the write-once guard in
+`billstore.Upsert` — which is the store defending its own invariant rather than an endpoint asking it
+for permission.
+
+One read survives, and it is the one the table was built for: `GET /bills/:id`.
 
 **`GET /bills/:id` reads the projection first.** A closed bill is served from Postgres with no
 Temporal call at all — verified in a trace: one `SELECT`, 8.4 ms, no `DescribeWorkflowExecution`. That
@@ -428,6 +520,20 @@ A monthly bill with a few thousand fees sits comfortably inside that. A workflow
 API call does not, and the hard limit is not a slowdown — Temporal **terminates** the execution. That
 is worse here than it sounds: a terminated workflow never runs its closing `PersistBill`, so the bill
 would be stranded `open` in the projection with every line item gone.
+
+**Payload size bites before the event count does, and it bites in a worse place.** `PersistBillRequest`
+carries the *whole* `BillState` on every write — every line item, not a delta — and so does the
+`Invoice` the workflow returns and `CloseBill` reads. Both are single Temporal payloads, and the
+server's default blob limit is 2 MB, with warnings well below it. At realistic line-item JSON that
+lands nearer 8–10k items than the 12,500 the event arithmetic suggests, so the table above is the
+optimistic bound rather than the operative one.
+
+The reason it matters more than a lower ceiling: the sealing write retries *indefinitely* precisely
+so that a database outage leaves a bill visibly stuck rather than quietly unrecoverable. A payload
+that is too large is not a transient failure, so that policy converts "this bill cannot be persisted"
+into "this bill is wedged forever" — the one failure mode the retry policy was chosen to avoid. The
+fix is the same compaction described below, which is another reason it is the change to make first if
+this service is ever pointed at per-request billing.
 
 The fix is to periodically `ContinueAsNew`: the workflow ends its current *run* and immediately starts
 a fresh run of itself — same workflow id, so `bill::cust_42::USD::2026-08` is still the same bill, but
@@ -543,13 +649,21 @@ rather than re-capturing the old ones.
 than on `client.Client`, so a test can construct a `Service` by hand and drive the branches a real
 server will not produce on demand: an add landing on a workflow that completed a millisecond earlier
 (409, not 404), each refusal the update's validator can return mapped to its status, the
-`NotFound`/`Describe` dance that makes closing idempotent, a bill whose workflow was terminated by an
+bill completing between being described as running and being signalled, a bill terminated by an
 operator, and the full Temporal-error-to-HTTP-code table. Encore does not intercept a method call on a
 hand-built struct, so `initService` never runs and nothing is dialled.
 
-One test asserts an absence: the fake fails any call a test has not wired, so leaving `queryWorkflow`
-unset is what pins "adding an item does not read the bill first". A reintroduced read-before-write
-fails by name rather than as a latency regression nobody measures.
+Several tests assert an absence, which the fake makes possible: it fails any call a test has not
+wired, so leaving `queryWorkflow` unset is what pins "adding an item does not read the bill first".
+The same trick, run the other way round, pins the write paths keeping clear of Postgres —
+`TestCreateBillDoesNotConsultTheProjection` and `TestCloseBillDoesNotConsultTheProjection` seed a
+sealed row under the very id being written and then require the endpoint to reach Temporal anyway. A
+reintroduced read-before-write fails by name rather than as a latency regression nobody measures.
+
+`unreadableBill` is tested as a function rather than through an endpoint, because the interesting
+input — a projection read that failed — is the one thing the fake Temporal client cannot produce. The
+three cases are the whole rule: Temporal's `NotFound` plus a store error is a 500, `NotFound` with the
+store healthy is a 404, and anything that is not a `NotFound` keeps its own code either way.
 
 Also verified to bite: removing the branch that turns an add's `NotFound` into a 409 fails exactly one
 test, with `error code = not_found, want aborted`.
@@ -569,9 +683,16 @@ keyset test pages one row at a time through five bills sharing an `opened_at`, w
 plausible rewrites fail in opposite directions — `opened_at <` drops the rest of the tied run,
 `opened_at <=` re-serves it forever.
 
+A third test covers what the `SET` list is allowed to carry. When a run dies unsealed and the month is
+opened again, the replacement bill takes over the existing row — same id, same table entry — and
+`opened_at` has to move with it. It is the listing's sort key and half the keyset cursor, so a
+replacement left holding the dead run's timestamp sorts by a moment belonging to a bill that no longer
+exists. The identity columns are deliberately *not* in the list: customer, currency, period and
+`period_start` are all derived from the id, so a row keyed on that id can never disagree with them.
+
 Checked by mutation rather than by a green run: neutering the guard to always-true, reducing it to its
-first arm, dropping the id from the tuple, and making the bound inclusive each fail these tests by
-name.
+first arm, dropping the id from the tuple, making the bound inclusive, and dropping `opened_at` from
+the `SET` list each fail these tests by name.
 
 ## Known limitations
 
@@ -639,6 +760,25 @@ name.
   never be signalled again. There is no "retry collection" endpoint and no dunning. Making them
   separate lifecycles is the change described above, and it is what would let a failed charge be
   retried, escalated or written off later.
+- **The create path's correctness rests on a retention setting this repo cannot assert.** Nothing in
+  the code checks that the namespace retains an execution record for longer than a billing period.
+  With retention shorter than the remainder of a month — 24 hours on the dev server — a bill closed
+  early can have its record purged before the month ends, and a second `POST /bills` for that month
+  then starts a fresh run under the id of a bill that has already been charged. The store's
+  write-once guard stops it destroying the first invoice, and turns it into a stuck bill rather than a
+  silent one, but it does not stop the second charge. **Retention must exceed 31 days**; 90 is the
+  assumption here. A deployment checklist is the right place for that, and a startup assertion against
+  `DescribeNamespace` would be better still.
+- **`POST /bills/:id/close` cannot close a bill whose month has passed.** It answers 409 rather than
+  repeating the invoice, which is the price of bounding its id space so it needs no projection read.
+  For a bill closed by the period-end timer this costs nothing — there was never anything to do — but
+  a caller retrying a close across a month boundary gets an error where it once got a 200. The error
+  names the period and points at `GET /bills/:id`, which still serves the invoice.
+- **`GET /bills` needs Postgres and has no fallback**, since a listing is the one thing only the
+  projection can serve. `GET /bills/:id` is unaffected — it falls through to the workflow, so every
+  bill currently accruing stays readable — and the write paths no longer read the projection at all,
+  so creating and closing bills now survive a database outage that once took them out. Closing still
+  *completes* only once Postgres is back, because the invoice write retries until it lands.
 - **The projection is never reconciled.** Nothing sweeps for bills whose closing write is missing
   because a worker was down for longer than the workflow survived. A production deployment would run a
   periodic reconciliation over Temporal's visibility index against this table.

@@ -198,13 +198,15 @@ Errors use Encore's [`errs`](https://encore.dev/docs/go/primitives/api-errors) p
 |---|---|---|
 | Bill already exists for that customer, currency and period | `already_exists` | 409 |
 | Bill for that period is already closed, and a billed period does not reopen | `already_exists` | 409 |
+| Closing a bill whose period has ended — read it with `GET /bills/:id` | `aborted` | 409 |
 | Line item on a closed bill | `aborted` | 409 |
 | Repeated line item id | `already_exists` | 409 |
 | Currency does not match the bill | `invalid_argument` | 400 |
+| Line item with no idempotency key | `invalid_argument` | 400 |
 | Malformed bill id, bad currency, bad page size or period range | `invalid_argument` | 400 |
 | Unknown bill | `not_found` | 404 |
 | Temporal unreachable | `unavailable` | 503 |
-| The projection cannot be read | `internal` | 500 |
+| The projection cannot be read, and Temporal cannot answer either | `internal` | 500 |
 
 **A bill's id is its Temporal workflow id**: `bill::{customer_id}::{currency}::{YYYY-MM}`. That is
 what makes "one bill per customer per currency per period" an invariant enforced by the Temporal
@@ -227,16 +229,20 @@ locally and 0 (uncapped) everywhere else.
 ### `POST /bills/:id/items`
 
 ```json
-{ "id": "optional-idempotency-key", "description": "API calls",
+{ "id": "aug-overage", "description": "API calls",
   "amount_minor_units": 1999, "currency": "USD" }
 ```
 
-`id` is an idempotency key: delivery is at-least-once, the workflow dedupes on this key, and the fee
-lands on the bill exactly once however many times it is sent. What it does not do is replay the
-original response the way Stripe's idempotency keys do — the repeat is refused with
+`id` is a **required** idempotency key: delivery is at-least-once, the workflow dedupes on this key,
+and the fee lands on the bill exactly once however many times it is sent. What it does not do is
+replay the original response the way Stripe's idempotency keys do — the repeat is refused with
 `409 already_exists`, naming the amount already on the bill. A client retrying after a timeout should
-read that as "already applied" rather than as a failure. Omit the key and the server generates one
-per call, which makes a retry a second item.
+read that as "already applied" rather than as a failure.
+
+It is required rather than defaulted because a key the server invents is a *different* key on every
+attempt, and a client that timed out cannot tell a lost request from a lost response. Retrying is the
+normal case, not the exceptional one, so an omitted key is `400 invalid_argument` rather than a
+convenience that quietly bills the customer twice.
 
 Negative `amount_minor_units` are allowed and represent a credit or adjustment. A bill whose credits
 outweigh its fees closes with a negative total and `"charge":{"status":"skipped"}` — the processor is
@@ -326,7 +332,9 @@ curl -X POST "$API/bills/$BILL/close"
     "attempted_at":"2026-08-27T09:50:45.761744513Z"}}}
 ```
 
-Closing again returns the same invoice — it is idempotent. **Adding another item** → `409`:
+Closing again returns the same invoice — it is idempotent while the period is still running. Once the
+month has ended the bill is closed by the timer and a further close is a `409` pointing at
+`GET /bills/:id`. **Adding another item** → `409`:
 
 ```json
 {"code":"aborted","message":"bill \"bill::cust_42::USD::2026-08\" is closed and can no longer accept line items"}
@@ -340,9 +348,12 @@ curl "$API/bills?status=closed&customer_id=cust_42"
 ```json
 {"bills":[{"id":"bill::cust_42::USD::2026-08","customer_id":"cust_42","currency":"USD","period":"2026-08",
   "status":"closed","total":{"minor_units":2150,"display":"21.50","currency":"USD"},
-  "started_at":"2026-08-27T17:49:54.30945+08:00","closed_at":"2026-08-27T17:50:45.761744+08:00"}],
- "next_page_token":null}
+  "started_at":"2026-08-27T09:49:54.30945Z","closed_at":"2026-08-27T09:50:45.761744Z"}]}
 ```
+
+Timestamps are UTC here as everywhere else — Postgres hands a `timestamptz` back in the session's
+timezone, so the listing normalises rather than letting one endpoint answer in local time while the
+rest answer in `Z`. `next_page_token` is absent on the last page rather than present and empty.
 
 A listing filters by `status`, `customer_id` and period — `from` and `to` are inclusive `YYYY-MM`
 bounds, either standing on its own. Every filter runs in SQL, so a page holds exactly `page_size`
@@ -400,23 +411,28 @@ Encore and run under plain `go test` too.
 - **`money`** — cross-currency refusal, `int64` overflow at both bounds, negative amounts as credits.
 - **`workflow`** — the state machine under Temporal's in-memory test environment: no server, no
   Encore, and a mock clock, so a month-long durable timer fires instantly. Accrue-and-close totals,
-  dedupe over both transports, every refusal the update validator can return, the timer close, the
-  live query mid-flight, zero-total, credit-balance and failed charges, and both projection writes.
+  dedupe over both transports, every refusal the update validator can return — including the size and
+  shape bounds, which the workflow enforces because the CLI path never meets the API — the timer
+  close, the live query mid-flight, zero-total, credit-balance and failed charges, and both
+  projection writes.
 - **`workflow/replay_test.go`** — determinism regression tests. Three real histories captured from
   bills run end to end against a Temporal server, committed under
   [`workflow/testdata/`](workflow/testdata/) and replayed against current code. Verified to actually
   catch a break: inserting one extra activity call near the top of `BillWorkflow` fails all three.
 - **`billing`** — every validation rule and the code it produces, plus the endpoints over a fake
   Temporal client. The fake drives branches a real server will not produce on demand: an add landing
-  on a workflow that completed a millisecond earlier (409, not 404), the `NotFound`/`Describe` dance
-  that makes closing idempotent, Temporal reporting nobody polling the queue, and the full
-  error-to-HTTP-code table. Both halves of the create guard are pinned too — a sealed month refused
-  from the projection with no Temporal call at all, and a month whose run died unsealed starting
-  again under the same id.
+  on a workflow that completed a millisecond earlier (409, not 404), a bill that completes between
+  being described as running and being signalled, Temporal reporting nobody polling the queue, and the full
+  error-to-HTTP-code table. The write paths are pinned as *not* reading the projection: a sealed row
+  is seeded under the id being created or closed, and the endpoint has to reach Temporal anyway. A
+  month whose run died unsealed starting again under the same id is pinned too, along with the period
+  bound that refuses a close aimed at a month already over.
 - **`billstore`** — against real Postgres, one `et.NewTestDatabase()` per test: the `ON CONFLICT`
-  guard that stops a late opening write from reverting a closed bill, and the keyset comparison that
-  decides where a page resumes. Both verified by mutation — four plausible rewrites each fail these
-  tests by name.
+  guard that stops a late opening write from reverting a closed bill, the write-once guard that
+  refuses a second invoice under an id that already has one while still letting an at-least-once
+  retry of the same seal land, the columns a replacement run is allowed to take over, and the keyset
+  comparison that decides where a page resumes. All verified by mutation — the plausible rewrites
+  each fail these tests by name.
 
 [DESIGN.md § Testing](DESIGN.md#testing) covers what each of those pins, how to capture new replay
 fixtures, and what breaks replay.
@@ -440,11 +456,21 @@ The sharpest ones; the full list with reasoning is in
   amount, and the credit sits on the sealed invoice for someone to settle outside this service.
 - **A listing lags a brand-new bill**, and an open bill has no total in a listing and no line items
   ever. `GET /bills/:id` is immediate and complete either way.
+- **Only `GET /bills` needs the projection.** The write paths read Temporal and nothing else, and
+  `GET /bills/:id` carries a projection error rather than returning it — it falls through to Temporal,
+  so bills currently accruing stay readable through a database outage. A listing has no fallback,
+  since it is the one thing only the projection can serve.
+- **The create path assumes Temporal retention outlives a billing period.** A create can only address
+  the month in progress, so the execution record its duplicate check consults is at most a month old —
+  but with retention shorter than that (24 hours on the dev server) a bill closed early can be purged
+  before the month ends and the month re-created. **Retention must exceed 31 days**; 90 is assumed.
+  Nothing in the code checks it.
 - **A workflow terminated from outside stays `open` in the projection**, and the projection is never
   reconciled. That month can be created again — a run that died unsealed billed nothing — and the new
-  run upserts the stale row. What is not recoverable is a terminate that lands in the moment between
-  the invoice being written and the workflow completing: `POST /bills` refuses the month from the
-  projection, correctly, but a bill driven straight from the Temporal CLI would not be.
+  run upserts the stale row. A terminate landing in the moment between the invoice being written and
+  the workflow completing is the one case that can re-bill a month: the store refuses to overwrite the
+  sealed invoice, so the original survives and the second bill parks visibly in `closing`, but the
+  second charge has already been made by then.
 - **`ChargeBill` is a mock.** It logs and returns a reference derived from the bill id.
 - **Nothing enforces that `billing` and `billingworker` are configured alike**, and nothing here
   guarantees they land in separate processes — that is Encore Cloud allocation, set outside this repo.

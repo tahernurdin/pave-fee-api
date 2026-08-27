@@ -34,7 +34,12 @@ import (
 // The Service is constructed directly rather than resolved through Encore, so
 // initService never runs and no Temporal server is dialled.
 
-const testBillID = "bill::cust_42::USD::2026-08"
+// testBillID is the bill a create would open right now.
+//
+// It is derived from the clock rather than written out, because CloseBill
+// refuses any period but the month in progress: a literal id would pass for the
+// month it was written in and start failing the next one.
+var testBillID = BillID("cust_42", money.USD, monthStart(time.Now()))
 
 // fakeTemporal implements temporalClient with a function per method. A test
 // wires only the calls it expects; anything else fails where it happens, so a
@@ -215,6 +220,35 @@ func createInput(t *testing.T, customerID string) workflow.BillInput {
 	return in
 }
 
+// sealedCharge is the settled outcome carried by every sealed fixture below.
+var sealedCharge = workflow.ChargeResult{
+	Status:    workflow.ChargeSucceeded,
+	Reference: "ch_sealed",
+}
+
+// sealedBill is the state a bill workflow hands the projection at close: a
+// total, a reason and a closing timestamp, ready to be stored as an invoice.
+//
+// The period is passed in rather than fixed, because CloseBill now refuses any
+// month but the one in progress and a fixture pinned to a literal month would
+// pass only until that month ended.
+func sealedBill(billID, customerID string, periodStart time.Time) workflow.BillState {
+	closedAt := periodStart.AddDate(0, 0, 2)
+	return workflow.BillState{
+		BillID:      billID,
+		CustomerID:  customerID,
+		Currency:    money.USD,
+		Status:      workflow.StatusClosed,
+		CloseReason: workflow.CloseReasonManual,
+		PeriodStart: periodStart,
+		PeriodEnd:   periodStart.AddDate(0, 1, 0),
+		OpenedAt:    periodStart,
+		ClosedAt:    &closedAt,
+		LineItems:   []workflow.LineItem{},
+		Total:       money.Money{Amount: 2150, Currency: money.USD},
+	}
+}
+
 // projectedBill is the state a bill workflow hands the projection when it opens:
 // identity and period, nothing accrued.
 func projectedBill(in workflow.BillInput) workflow.BillState {
@@ -233,6 +267,7 @@ func projectedBill(in workflow.BillInput) workflow.BillState {
 
 func validItem() *AddLineItemParams {
 	return &AddLineItemParams{
+		ID:               "item-1",
 		Description:      "API calls",
 		AmountMinorUnits: 1999,
 		Currency:         "USD",
@@ -272,6 +307,37 @@ func TestTemporalErrorMapping(t *testing.T) {
 // A second create for the same customer, currency and period is refused by the
 // Temporal server. The endpoint has to turn that into 409 rather than letting
 // it fall through to the generic 503 mapping.
+// A projection read that failed must not be laundered into a confident 404.
+//
+// GetBill asks Postgres first and Temporal second, and Temporal forgets a closed
+// bill once retention lapses — which is the exact case the projection covers. So
+// "Temporal has never heard of it" plus "Postgres could not be read" is not
+// evidence the bill is absent; it is evidence nobody managed to look. Telling a
+// caller 404 about a bill sitting in a table is worse than admitting the read
+// failed, because a 404 is an answer they will believe.
+func TestUnreadableBillDoesNotTurnAFailedReadIntoA404(t *testing.T) {
+	t.Parallel()
+
+	storeErr := errs.B().Code(errs.Internal).Msg("could not read the stored invoice").Err()
+	gone := serviceerror.NewNotFound("no such execution")
+
+	if got := errs.Code(unreadableBill(gone, testBillID, storeErr)); got != errs.Internal {
+		t.Errorf("code = %v, want internal when the projection could not be read", got)
+	}
+
+	// The projection answered perfectly well and had nothing. The bill is
+	// genuinely gone, and 404 is the truth.
+	if got := errs.Code(unreadableBill(gone, testBillID, nil)); got != errs.NotFound {
+		t.Errorf("code = %v, want not_found when both copies were consulted", got)
+	}
+
+	// Anything that is not a 404 is its own answer: a Temporal that is refusing
+	// calls is unavailable whether or not Postgres was up.
+	if got := errs.Code(unreadableBill(errors.New("connection refused"), testBillID, storeErr)); got != errs.Unavailable {
+		t.Errorf("code = %v, want unavailable", got)
+	}
+}
+
 func TestCreateBillRejectsADuplicatePeriod(t *testing.T) {
 	t.Parallel()
 
@@ -291,16 +357,16 @@ func TestCreateBillRejectsADuplicatePeriod(t *testing.T) {
 	}
 }
 
-// A month whose invoice is already sealed does not reopen — and the check that
-// says so has to be the projection rather than the reuse policy. The policy is
-// enforced against Temporal's execution record, which retention eventually
-// takes; once it is gone a create for the same month would start a fresh run
-// under the same id, and that run's close would overwrite an invoice that has
-// already been charged.
+// A create consults Temporal and nothing else.
 //
-// The fake has no methods wired, so any call into Temporal fails the test at the
-// call site: this asserts the create was refused before it ever got there.
-func TestCreateBillRefusesAMonthWhoseInvoiceIsSealed(t *testing.T) {
+// The reuse and conflict policies are the whole of the duplicate guard now, and
+// they can be because a create only ever addresses the month in progress: the
+// period comes from the clock, so the execution record being arbitrated against
+// is at most a month old and still inside the retention window. Nothing here
+// reads the projection, and a sealed row for this very month must not change
+// the answer — the store's own write-once guard covers the one id Temporal
+// wrongly permits, which is billstore's test to make, not this one's.
+func TestCreateBillDoesNotConsultTheProjection(t *testing.T) {
 	t.Parallel()
 
 	in := createInput(t, "cust_sealed")
@@ -317,14 +383,20 @@ func TestCreateBillRefusesAMonthWhoseInvoiceIsSealed(t *testing.T) {
 		t.Fatalf("seed the projection: %v", err)
 	}
 
-	svc := serviceWith(t, &fakeTemporal{})
+	var started bool
+	svc := serviceWith(t, &fakeTemporal{
+		executeWorkflow: func(context.Context, client.StartWorkflowOptions, any, ...any) (client.WorkflowRun, error) {
+			started = true
+			return fakeRun{}, nil
+		},
+	})
 
-	_, err := svc.CreateBill(context.Background(),
-		&CreateBillParams{CustomerID: "cust_sealed", Currency: "USD"})
-
-	requireCode(t, err, errs.AlreadyExists)
-	if meta := errs.Meta(err); meta["status"] != string(workflow.StatusClosed) {
-		t.Errorf("error metadata = %v, want the bill reported closed", meta)
+	if _, err := svc.CreateBill(context.Background(),
+		&CreateBillParams{CustomerID: "cust_sealed", Currency: "USD"}); err != nil {
+		t.Fatalf("CreateBill: %v", err)
+	}
+	if !started {
+		t.Error("the create was decided without reaching Temporal, want the policies to arbitrate it")
 	}
 }
 
@@ -387,8 +459,13 @@ func TestAddLineItemRejectsASealedBill(t *testing.T) {
 	_, err := svc.AddLineItem(context.Background(), testBillID, validItem())
 
 	requireCode(t, err, errs.Aborted)
-	if meta := errs.Meta(err); meta["status"] != string(workflow.StatusClosing) {
-		t.Errorf("error metadata = %v, want the bill reported closing", meta)
+
+	// The bill's own words reach the caller verbatim. The endpoint does not
+	// restate the status as metadata, because this refusal covers closing *and*
+	// closed — the seal lands before the workflow completes — and a fixed answer
+	// would be wrong for one of them.
+	if msg := err.Error(); !strings.Contains(msg, "can no longer accept line items") {
+		t.Errorf("error = %q, want the workflow's own refusal", msg)
 	}
 }
 
@@ -543,10 +620,11 @@ func TestAddLineItemMapsACurrencyMismatch(t *testing.T) {
 // Closing an already-closed bill is the same request arriving twice, and must
 // return the original invoice rather than an error.
 //
-// This is the NotFound/Describe dance: Temporal reports a signal to a completed
-// workflow and a signal to a workflow that never existed identically, so the
-// endpoint asks Describe which it is. Describe succeeding means the execution
-// exists and is simply finished, and the invoice is still readable.
+// The endpoint asks Describe what the bill is before acting, so a completed one
+// is recognised as closed and its result read straight back. signalWorkflow is
+// left unwired deliberately: the fake fails any call a test has not set up, so
+// this also pins the absence — a closed bill is not signalled, and a revert to
+// signal-first would fail here by name rather than as an RPC nobody counts.
 func TestCloseBillIsIdempotentOnAnAlreadyClosedBill(t *testing.T) {
 	t.Parallel()
 
@@ -559,9 +637,6 @@ func TestCloseBillIsIdempotentOnAnAlreadyClosedBill(t *testing.T) {
 
 	var describeCalls int
 	svc := serviceWith(t, &fakeTemporal{
-		signalWorkflow: func(context.Context, string, string, string, any) error {
-			return serviceerror.NewNotFound("workflow execution already completed")
-		},
 		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
 			describeCalls++
 			return &workflowservice.DescribeWorkflowExecutionResponse{
@@ -591,7 +666,7 @@ func TestCloseBillIsIdempotentOnAnAlreadyClosedBill(t *testing.T) {
 	}
 
 	if describeCalls != 1 {
-		t.Errorf("Describe called %d times, want exactly 1 to disambiguate the NotFound", describeCalls)
+		t.Errorf("Describe called %d times, want exactly 1 to read the bill's state", describeCalls)
 	}
 	if got := resp.Invoice.Bill.Total.MinorUnits; got != 2150 {
 		t.Errorf("total = %d, want the original invoice's 2150", got)
@@ -601,75 +676,137 @@ func TestCloseBillIsIdempotentOnAnAlreadyClosedBill(t *testing.T) {
 	}
 }
 
-// The dance above works only while the history is still there. Once retention
-// has taken it, there is no execution to signal and none to describe, and the
-// endpoint has to answer from the sealed invoice instead — the same copy GetBill
-// serves, so the two cannot come to disagree about one closed bill.
+// A close consults Temporal and nothing else.
 //
-// The fake has no methods wired, so any call into Temporal fails the test at the
-// call site: this asserts the answer came from the projection and nowhere else.
-func TestCloseBillAnswersAPurgedBillFromTheProjection(t *testing.T) {
+// A sealed row under the very id being closed must not short-circuit the
+// endpoint: the period check upstream has already established that this bill's
+// month is still in progress, so its execution record is there to be signalled
+// and Temporal is the thing that owns whether it can be. A projection read here
+// would be a second opinion on a question the system of record can answer.
+//
+// The fake wires only the signal, so any *other* call into Temporal fails at
+// its call site — and a projection consulted first would return before the
+// signal was ever sent.
+func TestCloseBillDoesNotConsultTheProjection(t *testing.T) {
 	t.Parallel()
 
-	const billID = "bill::cust_purged::USD::2026-08"
+	periodStart := monthStart(time.Now())
+	billID := BillID("cust_sealed_row", money.USD, periodStart)
 
-	periodStart := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
-	closedAt := time.Date(2026, 8, 26, 2, 27, 0, 0, time.UTC)
+	if err := store.Upsert(context.Background(),
+		sealedBill(billID, "cust_sealed_row", periodStart), &sealedCharge); err != nil {
+		t.Fatalf("seed the projection: %v", err)
+	}
 
-	sealed := openBill()
-	sealed.BillID = billID
-	sealed.CustomerID = "cust_purged"
-	sealed.Status = workflow.StatusClosed
-	sealed.CloseReason = workflow.CloseReasonManual
-	sealed.PeriodStart = periodStart
-	sealed.PeriodEnd = periodStart.AddDate(0, 1, 0)
-	sealed.OpenedAt = periodStart
-	sealed.ClosedAt = &closedAt
-	sealed.Total = money.Money{Amount: 2150, Currency: money.USD}
+	var asked bool
+	svc := serviceWith(t, &fakeTemporal{
+		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+			asked = true
+			return nil, serviceerror.NewNotFound("workflow execution not found")
+		},
+	})
 
-	charge := workflow.ChargeResult{Status: workflow.ChargeSucceeded, Reference: "ch_sealed"}
-	if err := store.Upsert(context.Background(), sealed, &charge); err != nil {
+	_, err := svc.CloseBill(context.Background(), billID)
+
+	if !asked {
+		t.Fatal("the close was answered without asking Temporal, want the projection out of this path")
+	}
+	// Temporal reporting the bill gone is now the whole answer, sealed row or not.
+	requireCode(t, err, errs.NotFound)
+}
+
+// GetBill still reads the projection first, and that is the one read the table
+// exists for.
+//
+// It is what makes a closed bill readable for as long as the business needs it
+// rather than for as long as Temporal keeps the history — the create and close
+// paths gave their reads up, this one cannot. The fake has no methods wired, so
+// any call into Temporal fails at the call site: the answer came from Postgres
+// and nowhere else.
+func TestGetBillServesASealedInvoiceFromTheProjection(t *testing.T) {
+	t.Parallel()
+
+	periodStart := monthStart(time.Now())
+	billID := BillID("cust_purged", money.USD, periodStart)
+
+	if err := store.Upsert(context.Background(),
+		sealedBill(billID, "cust_purged", periodStart), &sealedCharge); err != nil {
 		t.Fatalf("seed the projection: %v", err)
 	}
 
 	svc := serviceWith(t, &fakeTemporal{})
 
-	resp, err := svc.CloseBill(context.Background(), billID)
-	if err != nil {
-		t.Fatalf("CloseBill: %v", err)
-	}
-
-	if got := resp.Invoice.Bill.Total.MinorUnits; got != 2150 {
-		t.Errorf("total = %d, want the sealed invoice's 2150", got)
-	}
-	if got := resp.Invoice.Bill.Status; got != string(workflow.StatusClosed) {
-		t.Errorf("status = %q, want closed", got)
-	}
-	if got := resp.Invoice.Charge.Reference; got != "ch_sealed" {
-		t.Errorf("charge reference = %q, want the sealed ch_sealed", got)
-	}
-
-	// The promise this exists to keep: both endpoints, one answer.
-	gotBill, err := svc.GetBill(context.Background(), billID)
+	got, err := svc.GetBill(context.Background(), billID)
 	if err != nil {
 		t.Fatalf("GetBill: %v", err)
 	}
-	if gotBill.Bill.Total.MinorUnits != resp.Invoice.Bill.Total.MinorUnits {
-		t.Errorf("GetBill total = %d, CloseBill total = %d, want the same closed bill",
-			gotBill.Bill.Total.MinorUnits, resp.Invoice.Bill.Total.MinorUnits)
+
+	if want := int64(2150); got.Bill.Total.MinorUnits != want {
+		t.Errorf("total = %d, want the sealed invoice's %d", got.Bill.Total.MinorUnits, want)
+	}
+	if got.Bill.Status != string(workflow.StatusClosed) {
+		t.Errorf("status = %q, want closed", got.Bill.Status)
+	}
+	if got.Charge == nil || got.Charge.Reference != "ch_sealed" {
+		t.Errorf("charge = %+v, want the sealed ch_sealed", got.Charge)
 	}
 }
 
-// The other half of the same dance. Describe also failing with NotFound means
-// the bill genuinely does not exist, which is a 404 rather than a successful
-// idempotent close.
+// A close aimed at a month that has ended is refused before either store is
+// consulted.
+//
+// The bill for a past period was closed by the period-end timer, so there is
+// nothing for this endpoint to do but repeat an answer GET /bills/:id already
+// gives — and refusing from the id and the clock alone is what keeps this
+// endpoint addressing the same span of months CreateBill does. Both then reach
+// only bills whose execution record is still inside Temporal's retention
+// window, which is the assumption the rest of this endpoint now rests on.
+//
+// The fake has no methods wired and the projection is never seeded, so this
+// passes only if the refusal cost no I/O at all: a call into Temporal fails at
+// its call site, and a bill found in Postgres would answer 200 instead.
+func TestCloseBillRefusesAPeriodThatHasEnded(t *testing.T) {
+	t.Parallel()
+
+	lastMonth := monthStart(time.Now()).AddDate(0, -1, 0)
+	billID := BillID("cust_42", money.USD, lastMonth)
+
+	svc := serviceWith(t, &fakeTemporal{})
+
+	_, err := svc.CloseBill(context.Background(), billID)
+
+	// 409: the request is well-formed and the caller is permitted, but it
+	// conflicts with the state the timer has already put the bill in.
+	requireCode(t, err, errs.Aborted)
+
+	// The caller has to be told where the invoice is, or they retry the close.
+	if msg := err.Error(); !strings.Contains(msg, "GET /bills/"+billID) {
+		t.Errorf("error = %q, want it to point at the endpoint that serves the invoice", msg)
+	}
+}
+
+// A close for a month that has not started is a malformed request rather than a
+// conflict: the period is derived from the clock at create time, so no such
+// bill can exist to be closed.
+func TestCloseBillRefusesAPeriodThatHasNotStarted(t *testing.T) {
+	t.Parallel()
+
+	nextMonth := monthStart(time.Now()).AddDate(0, 1, 0)
+	billID := BillID("cust_42", money.USD, nextMonth)
+
+	svc := serviceWith(t, &fakeTemporal{})
+
+	_, err := svc.CloseBill(context.Background(), billID)
+	requireCode(t, err, errs.InvalidArgument)
+}
+
+// A bill Temporal has never heard of is a 404, and nothing is signalled on the
+// way to finding that out — signalWorkflow is unwired, so a close that tried
+// would fail at the call site.
 func TestCloseBillReportsAnUnknownBill(t *testing.T) {
 	t.Parallel()
 
 	svc := serviceWith(t, &fakeTemporal{
-		signalWorkflow: func(context.Context, string, string, string, any) error {
-			return serviceerror.NewNotFound("no such execution")
-		},
 		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
 			return nil, serviceerror.NewNotFound("no such execution")
 		},
@@ -677,6 +814,86 @@ func TestCloseBillReportsAnUnknownBill(t *testing.T) {
 
 	_, err := svc.CloseBill(context.Background(), testBillID)
 	requireCode(t, err, errs.NotFound)
+}
+
+// A run that ended without completing has no invoice and never will, so closing
+// it is a 500 naming the state rather than a wait on a result that will never
+// arrive. GetBill reaches the same answer from the same input, and both go
+// through endedWithoutInvoice so the two cannot come to word it differently.
+func TestCloseBillRefusesABillThatEndedWithoutAnInvoice(t *testing.T) {
+	t.Parallel()
+
+	svc := serviceWith(t, &fakeTemporal{
+		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+			return &workflowservice.DescribeWorkflowExecutionResponse{
+				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
+					Status: enums.WORKFLOW_EXECUTION_STATUS_TERMINATED,
+				},
+			}, nil
+		},
+	})
+
+	_, err := svc.CloseBill(context.Background(), testBillID)
+
+	requireCode(t, err, errs.Internal)
+	if meta := errs.Meta(err); meta["workflow_status"] == "" {
+		t.Errorf("error metadata = %v, want the workflow status recorded", meta)
+	}
+}
+
+// The race the Describe-first shape has to survive: the bill completes between
+// being described as running and being signalled — the period-end timer firing,
+// or a concurrent close. That is not a failure. The bill is closed, which is
+// what the request wanted, so its invoice is read back as usual.
+//
+// A second Describe would be wasted work here: the first already established the
+// execution exists, so this NotFound cannot mean an unknown bill.
+func TestCloseBillToleratesABillThatClosesMidRequest(t *testing.T) {
+	t.Parallel()
+
+	sealed := openBill()
+	sealed.Status = workflow.StatusClosed
+	sealed.Total = money.Money{Amount: 2150, Currency: money.USD}
+
+	var describeCalls int
+	svc := serviceWith(t, &fakeTemporal{
+		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+			describeCalls++
+			return &workflowservice.DescribeWorkflowExecutionResponse{
+				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
+					Status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING,
+				},
+			}, nil
+		},
+		signalWorkflow: func(context.Context, string, string, string, any) error {
+			return serviceerror.NewNotFound("workflow execution already completed")
+		},
+		getWorkflow: func(context.Context, string, string) client.WorkflowRun {
+			return fakeRun{get: func(valuePtr any) error {
+				inv, ok := valuePtr.(*workflow.Invoice)
+				if !ok {
+					return fmt.Errorf("unexpected result target %T", valuePtr)
+				}
+				*inv = workflow.Invoice{
+					Bill:   sealed,
+					Charge: workflow.ChargeResult{Status: workflow.ChargeSucceeded, Reference: "ch_race"},
+				}
+				return nil
+			}}
+		},
+	})
+
+	resp, err := svc.CloseBill(context.Background(), testBillID)
+	if err != nil {
+		t.Fatalf("CloseBill: %v", err)
+	}
+	if describeCalls != 1 {
+		t.Errorf("Describe called %d times, want 1: the signal's NotFound needs no second lookup",
+			describeCalls)
+	}
+	if got := resp.Invoice.Bill.Total.MinorUnits; got != 2150 {
+		t.Errorf("total = %d, want the invoice of the bill that closed underneath us", got)
+	}
 }
 
 // A bill whose workflow was terminated or timed out has no invoice and never

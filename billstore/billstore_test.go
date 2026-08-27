@@ -3,6 +3,7 @@ package billstore
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -182,6 +183,38 @@ func TestUpsertRepeatsTheOpenWriteHarmlessly(t *testing.T) {
 //
 // A PeriodStart east of UTC is what tells the two rules apart — here it is
 // September locally and August in UTC.
+// A month re-created after its run died unsealed takes over the row, opened_at
+// included.
+//
+// This is the recovery path the reuse policy exists to allow: a bill terminated
+// by an operator or by the history cap wrote no invoice, so the month can be
+// opened again under the same id — and the same id means the same row. opened_at
+// is the listing's sort key and half the keyset cursor, so a replacement left
+// carrying the dead run's timestamp would sort by a moment belonging to a bill
+// that no longer exists.
+func TestUpsertRepairsOpenedAtWhenAMonthIsReopened(t *testing.T) {
+	t.Parallel()
+	s, db := newStore(t)
+
+	dead := openBill("cust_42", augustStart, openedAt)
+	mustUpsert(t, s, dead, nil)
+
+	// The operator terminates it and the month is created again, later the same
+	// day. Same customer, same currency, same period, so the same id.
+	reopened := openBill("cust_42", augustStart, openedAt.Add(6*time.Hour))
+	mustUpsert(t, s, reopened, nil)
+
+	var got time.Time
+	if err := db.QueryRow(context.Background(),
+		`SELECT opened_at FROM bills WHERE id = $1`, dead.BillID).Scan(&got); err != nil {
+		t.Fatalf("read opened_at: %v", err)
+	}
+	if !got.Equal(reopened.OpenedAt) {
+		t.Errorf("opened_at = %s, want the live run's %s, not the dead run's %s",
+			got.UTC(), reopened.OpenedAt.UTC(), dead.OpenedAt.UTC())
+	}
+}
+
 func TestUpsertIndexesThePeriodTheBillIDCarries(t *testing.T) {
 	t.Parallel()
 	s, db := newStore(t)
@@ -275,9 +308,9 @@ func TestUpsertRefusesToReopenAClosedBill(t *testing.T) {
 // a closed row".
 //
 // The write that seals the invoice is retried like any other activity, and it
-// arrives at a row that is already closed. It has to land: it is the write that
-// repairs the row, and a projection that refused it could never correct a
-// partially written close.
+// arrives at a row that is already closed. It has to land: an activity is
+// at-least-once, and a store that refused the second attempt would turn an
+// ordinary retry into a workflow that can never finish.
 func TestUpsertStillAppliesTheSealedWriteToAClosedBill(t *testing.T) {
 	t.Parallel()
 	s, db := newStore(t)
@@ -286,11 +319,12 @@ func TestUpsertStillAppliesTheSealedWriteToAClosedBill(t *testing.T) {
 	mustUpsert(t, s, bill, nil)
 	mustUpsert(t, s, sealed(bill, 2150), succeeded("ch_1"))
 
-	// The retry, carrying the figures the workflow settled on.
-	mustUpsert(t, s, sealed(bill, 2400), succeeded("ch_2"))
+	// The retry. A replayed activity carries the same input it did the first
+	// time, so the invoice it presents is the one already stored.
+	mustUpsert(t, s, sealed(bill, 2150), succeeded("ch_1"))
 
-	if got := readRow(t, db, bill.BillID).TotalMinorUnits; got != 2400 {
-		t.Errorf("total = %d, want the resent 2400: a sealed write must reach a closed row", got)
+	if got := readRow(t, db, bill.BillID).TotalMinorUnits; got != 2150 {
+		t.Errorf("total = %d, want the resent 2150: a sealed write must reach a closed row", got)
 	}
 
 	inv, found, err := s.Invoice(context.Background(), bill.BillID)
@@ -300,8 +334,62 @@ func TestUpsertStillAppliesTheSealedWriteToAClosedBill(t *testing.T) {
 	if !found {
 		t.Fatal("Invoice not found after the sealed write was reapplied")
 	}
-	if inv.Charge.Reference != "ch_2" {
-		t.Errorf("charge reference = %q, want the resent ch_2", inv.Charge.Reference)
+	if inv.Charge.Reference != "ch_1" {
+		t.Errorf("charge reference = %q, want the resent ch_1", inv.Charge.Reference)
+	}
+}
+
+// A sealed invoice is immutable, and this is the only place that can be enforced
+// against every writer.
+//
+// The create path no longer reads this table, and Temporal cannot tell a run
+// terminated *after* its invoice committed from one terminated before: the row
+// commits before the workflow completes, so both read as terminated and the
+// reuse policy permits a second bill under the same id. That second bill closes
+// with an invoice of its own, and without this guard it would overwrite one that
+// has already been charged — the original gone, and no error anywhere.
+//
+// The refusal is an error rather than a silent no-op because the persist
+// activity retries without limit: the second bill parks in `closing` and stays
+// visibly stuck, which is the same trade made everywhere else here. A bill
+// someone has to come and look at beats a charged invoice quietly replaced.
+func TestUpsertRefusesToOverwriteASealedInvoice(t *testing.T) {
+	t.Parallel()
+	s, db := newStore(t)
+
+	bill := openBill("cust_42", augustStart, openedAt)
+	mustUpsert(t, s, bill, nil)
+	mustUpsert(t, s, sealed(bill, 2150), succeeded("ch_1"))
+
+	before := readRow(t, db, bill.BillID)
+
+	// A second run under the same id, closing with its own figures.
+	err := s.Upsert(context.Background(), sealed(bill, 2400), succeeded("ch_2"))
+	if err == nil {
+		t.Fatal("Upsert accepted a second invoice for a bill that already has one")
+	}
+	if !strings.Contains(err.Error(), bill.BillID) {
+		t.Errorf("error = %q, want it to name the bill it refused", err)
+	}
+
+	// The first invoice, untouched. updated_at is the exact assertion: every
+	// other column could match by luck, but an unchanged updated_at means the
+	// row was never written.
+	after := readRow(t, db, bill.BillID)
+	if after.TotalMinorUnits != 2150 {
+		t.Errorf("total = %d, want the first invoice's 2150", after.TotalMinorUnits)
+	}
+	if !after.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Errorf("updated_at moved from %v to %v: the row was written when the guard "+
+			"should have refused the write outright", before.UpdatedAt, after.UpdatedAt)
+	}
+
+	inv, found, err := s.Invoice(context.Background(), bill.BillID)
+	if err != nil || !found {
+		t.Fatalf("Invoice: %v (found %v)", err, found)
+	}
+	if inv.Charge.Reference != "ch_1" {
+		t.Errorf("charge reference = %q, want the original ch_1 preserved", inv.Charge.Reference)
 	}
 }
 

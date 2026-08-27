@@ -120,10 +120,34 @@ func (s *Store) Upsert(ctx context.Context, bill workflow.BillState, charge *wor
 		invoiceJSON = encoded
 	}
 
-	// The ON CONFLICT guard stops a late retry of the open write from reverting a
-	// bill that has since closed. Activity attempts can overlap, and a projection
-	// that can go backwards is worse than one that lags.
-	_, err := s.db.Exec(ctx, `
+	// Two guards decide whether the write lands, and they refuse different things.
+	//
+	// The first stops a late retry of the open write from reverting a bill that
+	// has since closed. Activity attempts can overlap, and a projection that can
+	// go backwards is worse than one that lags. A sealed write is exempt because
+	// it is the write that repairs a row, and it necessarily arrives at a row
+	// that is already closed.
+	//
+	// The second makes the invoice column write-once. A sealed invoice is
+	// immutable, and this is the only place that fact can be enforced against
+	// every writer: an id whose run was terminated after its invoice committed is
+	// one Temporal will happily let a second bill reuse, and that second bill's
+	// close would otherwise overwrite an invoice that has already been charged.
+	// The equality arm is what keeps the activity's at-least-once contract — a
+	// retry of the same seal carries the same invoice and must still land — so
+	// only a *different* invoice under an id that already has one is refused.
+	//
+	// The SET list carries every column a *later run under the same id* can
+	// legitimately change, and no more. customer_id, currency, period and
+	// period_start are all derived from the bill id, so a row keyed on that id
+	// can never disagree with them and re-assigning them would be noise.
+	// opened_at is the one that genuinely differs: when a run dies unsealed and
+	// the month is created again, the replacement bill opened at its own moment,
+	// not the dead one's — and opened_at is both the listing's sort key and half
+	// the keyset cursor, so leaving it stale sorts the live bill by a timestamp
+	// belonging to a bill that no longer exists.
+	var written string
+	err := s.db.QueryRow(ctx, `
 		INSERT INTO bills (
 			id, customer_id, currency, period, status,
 			period_start, period_end, opened_at, closed_at, close_reason,
@@ -133,19 +157,46 @@ func (s *Store) Upsert(ctx context.Context, bill workflow.BillState, charge *wor
 		ON CONFLICT (id) DO UPDATE SET
 			status            = EXCLUDED.status,
 			period_end        = EXCLUDED.period_end,
+			opened_at         = EXCLUDED.opened_at,
 			closed_at         = EXCLUDED.closed_at,
 			close_reason      = EXCLUDED.close_reason,
 			total_minor_units = EXCLUDED.total_minor_units,
 			invoice           = COALESCE(EXCLUDED.invoice, bills.invoice),
 			updated_at        = now()
-		WHERE bills.status <> $13 OR EXCLUDED.invoice IS NOT NULL
+		WHERE (bills.status <> $13 OR EXCLUDED.invoice IS NOT NULL)
+		  AND (bills.invoice IS NULL OR bills.invoice = EXCLUDED.invoice)
+		RETURNING id
 	`,
 		bill.BillID, bill.CustomerID, string(bill.Currency),
 		bill.PeriodStart.UTC().Format(workflow.PeriodLayout), status,
 		bill.PeriodStart, bill.PeriodEnd, bill.OpenedAt, closedAt, closeReason,
 		bill.Total.Amount, invoiceJSON, StatusClosed,
-	)
-	if err != nil {
+	).Scan(&written)
+
+	switch {
+	case errors.Is(err, sqldb.ErrNoRows):
+		// A guard refused the write, and which one decides whether that is
+		// routine or an emergency.
+		//
+		// For the open write it is routine: a retry that lost a race with the
+		// close is exactly what the first guard is for, and reporting it would
+		// make the activity retry something that is already correct.
+		//
+		// For a sealed write it is not. Reaching here means this bill produced an
+		// invoice that disagrees with one already stored under its id, which
+		// means the month was billed twice. Returning an error parks the workflow
+		// in `closing` — the persist activity retries without limit — so the bill
+		// stays visibly stuck instead of quietly replacing a charged invoice with
+		// a second one. That is the same trade the retry policy makes everywhere
+		// else here: a stuck bill someone will find beats a silent loss.
+		if charge != nil {
+			return fmt.Errorf(
+				"refusing to overwrite the sealed invoice for bill %s: an invoice is already "+
+					"stored under this id and a sealed invoice is immutable", bill.BillID)
+		}
+		return nil
+
+	case err != nil:
 		return fmt.Errorf("upsert bill %s: %w", bill.BillID, err)
 	}
 	return nil

@@ -84,6 +84,11 @@ func listBills(ctx context.Context, q ListQuery, after listCursor) ([]BillSummar
 }
 
 // toBillSummary renders a projection row as the list view of a bill.
+//
+// The timestamps are forced to UTC. Postgres hands back a timestamptz in the
+// session's timezone, so without this a listing reports the same instants as
+// GET /bills/:id but spelled with a local offset — one API, two clock
+// conventions, and a diff between the two responses that is pure noise.
 func toBillSummary(r billstore.Row) BillSummary {
 	b := BillSummary{
 		ID:         r.ID,
@@ -91,8 +96,8 @@ func toBillSummary(r billstore.Row) BillSummary {
 		Currency:   r.Currency,
 		Period:     r.Period,
 		Status:     r.Status,
-		StartedAt:  r.OpenedAt,
-		ClosedAt:   r.ClosedAt,
+		StartedAt:  r.OpenedAt.UTC(),
+		ClosedAt:   utcOrNil(r.ClosedAt),
 	}
 
 	// Only a closed bill's total is a fact. An open bill's items live in its
@@ -107,6 +112,17 @@ func toBillSummary(r billstore.Row) BillSummary {
 		}
 	}
 	return b
+}
+
+// utcOrNil normalises an optional timestamp to UTC, leaving an absent one
+// absent. A closed_at that is NULL means the bill is still open, which is a
+// different fact from a zero time.
+func utcOrNil(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	utc := t.UTC()
+	return &utc
 }
 
 // cursorSeparator splits the two halves of an encoded cursor. A bill id cannot

@@ -52,15 +52,17 @@ const (
 // append-only, so unbounded input is a real limit rather than a theoretical
 // one: enough oversized line items will push a bill past Temporal's history
 // cap and terminate it.
+//
+// Taken from the workflow package rather than spelled again here, for the same
+// reason periodLayout is: the workflow enforces these too, on the CLI path that
+// never reaches this file, and two copies of a bound are two bounds.
 const (
-	maxDescriptionLen = 512
-	maxItemIDLen      = 128
+	maxDescriptionLen = workflow.MaxDescriptionLen
+	maxItemIDLen      = workflow.MaxItemIDLen
 )
 
-// itemIDPattern bounds a client-supplied idempotency key. It is deliberately
-// permissive about shape — a UUID, a ULID and an upstream invoice reference all
-// pass — but not about size or whitespace.
-var itemIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:@/-]{1,128}$`)
+// itemIDPattern bounds a client-supplied idempotency key.
+var itemIDPattern = workflow.ItemIDPattern
 
 // StatusFilter selects which bills the list endpoint returns.
 type StatusFilter string
@@ -117,6 +119,47 @@ func ParseBillID(billID string) (customerID string, currency money.Currency, per
 			Msgf("malformed bill id %q: period must be %s", billID, periodHint).Err()
 	}
 	return parts[1], parsed, parts[3], nil
+}
+
+// EnsureCurrentPeriod refuses a request aimed at any month but the one in
+// progress. period is the YYYY-MM half of the bill id, as ParseBillID returns
+// it, so this costs a string compare and no I/O at all.
+//
+// It is what bounds CloseBill's id space to the size of CreateBill's. A create
+// derives its period from the clock and so can only ever address the current
+// month; a close takes its id from the path and, without this, can name any
+// month that ever existed. That difference is the whole reason the two
+// endpoints needed different reasoning about a bill Temporal has forgotten:
+// with both pinned to the month in progress, every bill either can address is
+// at most a month old and therefore still inside the retention window.
+//
+// The refusals differ because the two mistakes differ. A period that has ended
+// is a conflict with the bill's state — the period-end timer has already closed
+// it, or is closing it now — so it is 409, and the message points at the
+// endpoint that does have the invoice. A period that has not started is a
+// malformed request: no such bill can exist yet, because the period is taken
+// from the clock at create time and never from the caller.
+//
+// Months compare as strings because periodLayout is zero-padded, which is the
+// same property the projection's period filters rely on.
+func EnsureCurrentPeriod(billID, period string, now time.Time) error {
+	current := monthStart(now).Format(periodLayout)
+	switch {
+	case period == current:
+		return nil
+
+	case period < current:
+		return errs.B().Code(errs.Aborted).
+			Meta("bill_id", billID, "period", period, "current_period", current).
+			Msgf("billing period %s has ended, so bill %q is no longer open; read it with GET /bills/%s",
+				period, billID, billID).Err()
+
+	default:
+		return errs.B().Code(errs.InvalidArgument).
+			Meta("bill_id", billID, "period", period, "current_period", current).
+			Msgf("billing period %s has not started; a bill covers the month it is created in, which is %s",
+				period, current).Err()
+	}
 }
 
 // monthStart is the first instant of the UTC calendar month containing t.
@@ -209,7 +252,7 @@ type lineItemFields struct {
 	description string
 	currency    money.Currency
 	amount      money.Money
-	id          string // empty when the client supplied no idempotency key
+	id          string // the client's idempotency key, required and trimmed
 }
 
 // parseLineItemFields applies every rule that needs only the request itself,
@@ -245,8 +288,20 @@ func parseLineItemFields(params *AddLineItemParams) (lineItemFields, error) {
 			Msg("amount_minor_units must not be zero").Err()
 	}
 
+	// The idempotency key is required, not optional. Delivery to the workflow is
+	// at-least-once and a client that times out cannot tell a lost request from
+	// a lost response, so a retry is ordinary rather than exceptional — and a key
+	// the server invents per call is a different key each time, which turns that
+	// retry into a second fee on the customer's bill. Every other invariant in
+	// this API is enforced rather than documented; this one was the exception,
+	// and it was the one that costs money.
 	id := strings.TrimSpace(params.ID)
-	if id != "" && !itemIDPattern.MatchString(id) {
+	switch {
+	case id == "":
+		return lineItemFields{}, errs.B().Code(errs.InvalidArgument).
+			Msg("id is required: it is the idempotency key that keeps a retried fee " +
+				"from being charged twice").Err()
+	case !itemIDPattern.MatchString(id):
 		return lineItemFields{}, errs.B().Code(errs.InvalidArgument).
 			Msgf("id must be at most %d characters of [A-Za-z0-9._:@/-]", maxItemIDLen).Err()
 	}
@@ -272,13 +327,13 @@ func (p *AddLineItemParams) Validate() error {
 }
 
 // ParseLineItem turns an add-item request into the update payload. It is
-// parseLineItemFields plus the two things that need context the request does
-// not carry: the bill's currency, and an id to fall back on.
+// parseLineItemFields plus the one thing that needs context the request does not
+// carry: the bill's currency.
 //
-// generatedID is used when the client supplies no idempotency key. It is passed
-// in rather than generated here so this function stays pure and its output is
-// predictable in tests.
-func ParseLineItem(params *AddLineItemParams, billCurrency money.Currency, generatedID string) (workflow.AddLineItemRequest, error) {
+// It takes no fallback id. The idempotency key is the client's to choose and
+// required of it, so there is nothing left for this layer to invent — which also
+// leaves the function pure, and its output predictable in tests.
+func ParseLineItem(params *AddLineItemParams, billCurrency money.Currency) (workflow.AddLineItemRequest, error) {
 	fields, err := parseLineItemFields(params)
 	if err != nil {
 		return workflow.AddLineItemRequest{}, err
@@ -295,17 +350,8 @@ func ParseLineItem(params *AddLineItemParams, billCurrency money.Currency, gener
 			Msgf("bill is denominated in %s; cannot add a %s line item", billCurrency, fields.currency).Err()
 	}
 
-	id := fields.id
-	if id == "" {
-		id = generatedID
-	}
-	if id == "" {
-		return workflow.AddLineItemRequest{}, errs.B().Code(errs.Internal).
-			Msg("could not determine a line item id").Err()
-	}
-
 	return workflow.AddLineItemRequest{
-		ID:          id,
+		ID:          fields.id,
 		Description: fields.description,
 		Amount:      fields.amount,
 	}, nil

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/google/uuid"
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
@@ -26,11 +25,12 @@ import (
 // refused with 409 rather than quietly reopening a period that may already have
 // been charged.
 //
-// Temporal cannot be the whole of that guarantee, though, because it enforces
-// it against the execution record and that record is on a retention clock. The
-// half that has to outlive retention — a month whose invoice is already issued
-// does not reopen — is read from the projection below, which is the same copy
-// GetBill and CloseBill answer from.
+// Temporal can be the whole of that guarantee because a create can only ever
+// address the month in progress — the period comes from the clock below, never
+// from the request — so the execution record it is arbitrated against is at
+// most a month old and always well inside the namespace's retention window. It
+// is the deployment's retention setting that makes this true, and 90 days
+// against a 31-day period is the assumption; see DESIGN.md.
 //
 // Currency is part of that identity, which is what lets a customer be billed in
 // USD and GEL over the same month: two bills, each with one currency and one
@@ -45,23 +45,6 @@ func (s *Service) CreateBill(ctx context.Context, params *CreateBillParams) (*Cr
 	in, err := ParseCreateBill(params, time.Now(), maxPeriod)
 	if err != nil {
 		return nil, err
-	}
-
-	// An issued invoice is immutable, and this is the check that says so for
-	// longer than Temporal remembers the bill. A row with an invoice on it means
-	// the month was sealed and its charge settled, so the period is finished
-	// whatever the reuse policy below still knows about the run.
-	//
-	// An open bill has a row here too, with no invoice on it, so it falls
-	// through to the start below and is refused there as a running duplicate.
-	if _, sealed, err := storedInvoice(ctx, in.BillID); err != nil {
-		return nil, err
-	} else if sealed {
-		return nil, errs.B().Code(errs.AlreadyExists).
-			Meta("bill_id", in.BillID, "currency", string(in.Currency),
-				"status", string(workflow.StatusClosed)).
-			Msgf("the %s bill for customer %q in period %s is closed; a billed period does not reopen",
-				in.Currency, in.CustomerID, in.PeriodStart.Format(periodLayout)).Err()
 	}
 
 	opts := client.StartWorkflowOptions{
@@ -85,6 +68,17 @@ func (s *Service) CreateBill(ctx context.Context, params *CreateBillParams) (*Cr
 		// database outage would burn that customer-month for good. The stricter
 		// policy protects nothing the completed case does not already cover, and
 		// spends the only recovery route there is to do it.
+		//
+		// It permits one id it should not, and the cost of closing that here is
+		// what puts the guard elsewhere. The invoice row commits *before* the
+		// workflow completes, so a run terminated in that gap left a sealed,
+		// charged invoice behind and still reads as terminated — indistinguishable
+		// from one terminated before it sealed, which is the case that must stay
+		// reusable. Telling them apart needs the store that holds the invoice, so
+		// that is where it is done: billstore.Upsert refuses to overwrite a sealed
+		// invoice, which parks the second bill in `closing` rather than letting it
+		// replace a charged one. See DESIGN.md on why that is a stuck bill and not
+		// a read on this path.
 		//
 		// Neither policy is enough on its own, because ExecuteWorkflow defaults
 		// to *not* reporting the collision: without the third setting it returns
@@ -151,16 +145,22 @@ func (s *Service) GetBill(ctx context.Context, id string) (*GetBillResponse, err
 	// storedInvoice matches only a closed row with an invoice, so an open bill
 	// finds nothing here and falls through to the live query below, which is the
 	// only place its current figures exist.
-	if invoice, found, err := storedInvoice(ctx, id); err != nil {
-		return nil, err
-	} else if found {
-		charge := invoice.Charge
-		return &GetBillResponse{Bill: invoice.Bill, Charge: &charge}, nil
+	//
+	// A projection that cannot be read is carried rather than returned, which is
+	// the whole point of asking Temporal second. An open bill's figures were
+	// never in Postgres to begin with, so a database outage must not take out
+	// reads of every bill currently accruing — those the workflow can still
+	// answer for itself. The error comes back only if Temporal then reports the
+	// bill missing: see unreadableBill.
+	stored, found, storeErr := storedInvoice(ctx, id)
+	if storeErr == nil && found {
+		charge := stored.Charge
+		return &GetBillResponse{Bill: stored.Bill, Charge: &charge}, nil
 	}
 
 	desc, err := s.client.DescribeWorkflowExecution(ctx, id, "")
 	if err != nil {
-		return nil, temporalError(err, id)
+		return nil, unreadableBill(err, id, storeErr)
 	}
 
 	switch status := desc.GetWorkflowExecutionInfo().GetStatus(); status {
@@ -180,12 +180,24 @@ func (s *Service) GetBill(ctx context.Context, id string) (*GetBillResponse, err
 		return &GetBillResponse{Bill: invoice.Bill, Charge: &charge}, nil
 
 	default:
-		// Terminated, timed out, or failed. There is no invoice to report and
-		// pretending otherwise would be worse than saying so plainly.
-		return nil, errs.B().Code(errs.Internal).
-			Meta("bill_id", id, "workflow_status", status.String()).
-			Msgf("bill %q is in an unexpected state", id).Err()
+		return nil, endedWithoutInvoice(id, status)
 	}
+}
+
+// endedWithoutInvoice reports a workflow that is neither running nor completed:
+// terminated, cancelled, timed out or failed. There is no invoice to report and
+// there never will be one, and pretending otherwise would be worse than saying
+// so plainly.
+//
+// GetBill and CloseBill both switch on an execution status and both reach this
+// conclusion from the same input, so they say it in one place rather than two
+// that can drift. temporalError phrases the same news the same way for the
+// third route to it — waiting on the result of a run that ended this way — so a
+// dead bill reads identically however the caller finds out.
+func endedWithoutInvoice(billID string, status enums.WorkflowExecutionStatus) error {
+	return errs.B().Code(errs.Internal).
+		Meta("bill_id", billID, "workflow_status", status.String()).
+		Msgf("bill %q ended without producing an invoice", billID).Err()
 }
 
 // AddLineItem accrues a fee onto an open bill.
@@ -196,12 +208,16 @@ func (s *Service) GetBill(ctx context.Context, id string) (*GetBillResponse, err
 // rather than guessed at from a reading taken beforehand — and the response
 // carries the line item as the bill now holds it.
 //
-// Supply id to make retries safe. The workflow dedupes on that key, so a
-// retried add cannot double-charge — the repeat is refused with 409, naming the
-// amount already on the bill, the same way a second create for an existing bill
-// is refused. A client retrying after a timeout should read that as "already
-// applied" rather than as a failure. Without an id the server generates one per
-// call, which makes a retry a second item.
+// id is required, and is what makes retries safe. The workflow dedupes on that
+// key, so a retried add cannot double-charge — the repeat is refused with 409,
+// naming the amount already on the bill, the same way a second create for an
+// existing bill is refused. A client retrying after a timeout should read that
+// as "already applied" rather than as a failure.
+//
+// It is required rather than optional because a key the server invents is a new
+// key on every attempt, and a client that timed out cannot tell a lost request
+// from a lost response. Making the caller choose one is the difference between
+// a retry that is free and a retry that bills the customer twice.
 //
 //encore:api public method=POST path=/bills/:id/items
 func (s *Service) AddLineItem(ctx context.Context, id string, params *AddLineItemParams) (*AddLineItemResponse, error) {
@@ -214,7 +230,7 @@ func (s *Service) AddLineItem(ctx context.Context, id string, params *AddLineIte
 		return nil, err
 	}
 
-	item, err := ParseLineItem(params, currency, uuid.NewString())
+	item, err := ParseLineItem(params, currency)
 	if err != nil {
 		return nil, err
 	}
@@ -252,47 +268,73 @@ func (s *Service) AddLineItem(ctx context.Context, id string, params *AddLineIte
 // CloseBill ends the billing period and returns the final invoice: the total
 // being charged and every line item being charged.
 //
-// It is idempotent. Closing a bill that is already closed is the same request
-// arriving twice, not an error, and returns the invoice that was produced the
-// first time — for as long as the invoice exists, not for as long as Temporal
-// keeps the history.
+// It is idempotent within the period it can address. Closing a bill that is
+// already closed is the same request arriving twice, not an error, and returns
+// the invoice produced the first time. Once the month has ended the bill is
+// closed by the period-end timer and no longer reachable here at all — that is
+// a 409 pointing at GET /bills/:id, which is the endpoint that keeps serving
+// the invoice for as long as it exists.
 //
 //encore:api public method=POST path=/bills/:id/close
 func (s *Service) CloseBill(ctx context.Context, id string) (*CloseBillResponse, error) {
-	if _, _, _, err := ParseBillID(id); err != nil {
-		return nil, err
-	}
-
-	// The projection first, exactly as GetBill does it and for the same reason.
-	// Without this the idempotency promised above would outlive only the
-	// retention window: once the history is purged there is no execution left to
-	// signal and none to describe, so a second close would answer 404 for a bill
-	// GetBill is still returning happily. Two endpoints, two answers about one
-	// closed bill.
-	//
-	// An open bill has a row here too, but no invoice on it, so it finds nothing
-	// and falls through to the close below. Finding one means the bill is sealed
-	// and its charge already settled — the workflow writes the invoice before it
-	// completes — so there is nothing left to do but repeat the answer.
-	if invoice, found, err := storedInvoice(ctx, id); err != nil {
-		return nil, err
-	} else if found {
-		return &CloseBillResponse{Invoice: invoice}, nil
-	}
-
-	err := s.client.SignalWorkflow(ctx, id, "", workflow.CloseBillSignal,
-		workflow.CloseBillRequest{Reason: workflow.CloseReasonManual})
+	_, _, period, err := ParseBillID(id)
 	if err != nil {
-		// Temporal reports a signal to an unknown workflow and a signal to a
-		// completed one identically, as NotFound. Describe tells them apart: if
-		// the execution exists it is simply already closed, which is fine.
-		var notFound *serviceerror.NotFound
-		if !errors.As(err, &notFound) {
-			return nil, errs.WrapCode(err, errs.Unavailable, "could not close bill")
+		return nil, err
+	}
+
+	// A close names a month, and only the month in progress can still need one.
+	// A bill covers the month it was created in and the period-end timer closes
+	// it when that month ends, so a close aimed at an earlier period has nothing
+	// left to do: the bill is closed, or is closing as this arrives, and the
+	// invoice is what GET /bills/:id serves. Refusing it here — from the id and
+	// the clock, before any I/O — is what keeps this endpoint addressing the same
+	// span of months CreateBill does, which is how both stay answerable from an
+	// execution record still inside Temporal's retention window.
+	if err := EnsureCurrentPeriod(id, period, time.Now()); err != nil {
+		return nil, err
+	}
+
+	// Ask what the bill is before telling it to do anything. This is the same
+	// shape GetBill uses, and for the same reason: the execution status is the
+	// bill's state, so branching on it directly says what this endpoint does
+	// instead of leaving a reader to infer it from which error came back.
+	//
+	// It was the other way round — signal first, and disambiguate the NotFound
+	// that a completed bill and an unknown one both produce. That needed a second
+	// Describe on the error path to tell those apart, and it sent a signal to
+	// every already-closed bill knowing Temporal would reject it. Asking first
+	// costs one call on the close that does close, saves one on the close that
+	// repeats, and gives a terminated bill a branch of its own rather than a
+	// diagnosis inferred from the error of waiting on its result.
+	desc, err := s.client.DescribeWorkflowExecution(ctx, id, "")
+	if err != nil {
+		return nil, temporalError(err, id)
+	}
+
+	switch status := desc.GetWorkflowExecutionInfo().GetStatus(); status {
+	case enums.WORKFLOW_EXECUTION_STATUS_RUNNING:
+		// Open, or sealed and still collecting — both are RUNNING here, and the
+		// workflow refuses a second close itself, so this is safe either way.
+		if err := s.client.SignalWorkflow(ctx, id, "", workflow.CloseBillSignal,
+			workflow.CloseBillRequest{Reason: workflow.CloseReasonManual}); err != nil {
+			// The bill completed between the two calls — the period-end timer
+			// firing, or a concurrent close. Nothing was lost: it is closed, which
+			// is what this request wanted, and its result is read below. Describe
+			// has already established the execution exists, so a NotFound here
+			// cannot mean an unknown bill and needs no second lookup.
+			var notFound *serviceerror.NotFound
+			if !errors.As(err, &notFound) {
+				return nil, errs.WrapCode(err, errs.Unavailable, "could not close bill")
+			}
 		}
-		if _, describeErr := s.client.DescribeWorkflowExecution(ctx, id, ""); describeErr != nil {
-			return nil, temporalError(describeErr, id)
-		}
+
+	case enums.WORKFLOW_EXECUTION_STATUS_COMPLETED:
+		// Already closed. There is nothing to signal — the invoice is the
+		// workflow's return value and is read below, which is what makes a
+		// repeated close the same answer rather than an error.
+
+	default:
+		return nil, endedWithoutInvoice(id, status)
 	}
 
 	// Block on the workflow's result. This is the point of modelling the bill
@@ -386,8 +428,15 @@ func (s *Service) addLineItemError(ctx context.Context, err error, billID string
 			// collecting when the update arrived. The request is well-formed and
 			// the caller is permitted; it conflicts with the resource's state,
 			// which is what 409 is for. errs.Aborted maps to it.
+			//
+			// The status is not repeated as metadata. This refusal covers both
+			// closing and closed — the workflow seals before it completes, and an
+			// update landing in that window is refused by the same branch — so a
+			// fixed "closing" here would be wrong some of the time. The message
+			// the workflow composed names the state it was actually in, and that
+			// is the copy the caller sees.
 			return errs.B().Code(errs.Aborted).
-				Meta("bill_id", billID, "status", string(workflow.StatusClosing)).
+				Meta("bill_id", billID).
 				Msg(appErr.Message()).Err()
 
 		case workflow.ErrTypeDuplicateItem:
@@ -421,6 +470,26 @@ func (s *Service) addLineItemError(ctx context.Context, err error, billID string
 	}
 
 	return temporalError(err, billID)
+}
+
+// unreadableBill maps a Temporal failure that followed a projection read which
+// itself failed.
+//
+// A 404 is the truth only when both copies of the bill were actually consulted.
+// Temporal forgets a closed bill when retention lapses, which is exactly the
+// case the projection exists to cover — so with Postgres unreadable, "not found"
+// would be a confident lie about a bill that is sitting in a table nobody could
+// reach. The projection's own error surfaces instead, and the caller gets a 500
+// it should retry rather than a 404 it would believe.
+//
+// Any other Temporal failure is its own answer and stands: a terminated bill is
+// terminated whether or not the database was up.
+func unreadableBill(err error, billID string, storeErr error) error {
+	mapped := temporalError(err, billID)
+	if storeErr != nil && errs.Code(mapped) == errs.NotFound {
+		return storeErr
+	}
+	return mapped
 }
 
 // temporalError maps a Temporal client error onto an Encore error code.

@@ -10,6 +10,7 @@ package workflow
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"go.temporal.io/sdk/temporal"
@@ -273,7 +274,14 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 //
 // Every rule is re-checked here even though the API layer validates first: an
 // add can be sent straight to Temporal with the CLI, bypassing the API entirely,
-// and the workflow is the thing that owns the invariants.
+// and the workflow is the thing that owns the invariants. That includes the
+// size and shape bounds, which the API used to hold alone — they exist to keep
+// a bill's history from growing without limit, and history is this package's
+// problem, not the endpoint's.
+//
+// It does not normalise. The API trims and lower-cases on the way in; this
+// refuses what is unusable and stores the rest as sent, because a validator
+// that rewrote its input would be one more place the two paths could disagree.
 //
 // The errors are ApplicationErrors with a type rather than plain ones, because
 // on the update path they travel back to the caller and the service turns that
@@ -290,11 +298,27 @@ func validateLineItem(state *BillState, seen map[string]int, req AddLineItemRequ
 	case req.ID == "":
 		return temporal.NewApplicationError(
 			"id is required", ErrTypeInvalidItem)
+	case !ItemIDPattern.MatchString(req.ID):
+		return temporal.NewApplicationError(
+			fmt.Sprintf("id must be at most %d characters of [A-Za-z0-9._:@/-]", MaxItemIDLen),
+			ErrTypeInvalidItem)
+	case strings.TrimSpace(req.Description) == "":
+		return temporal.NewApplicationError(
+			"description is required", ErrTypeInvalidItem)
+	case len(req.Description) > MaxDescriptionLen:
+		return temporal.NewApplicationError(
+			fmt.Sprintf("description must be at most %d bytes", MaxDescriptionLen),
+			ErrTypeInvalidItem)
 	case req.Amount.Currency != state.Currency:
 		return temporal.NewApplicationError(
 			fmt.Sprintf("bill is denominated in %s; cannot add a %s line item",
 				state.Currency, req.Amount.Currency),
 			ErrTypeCurrencyMismatch)
+	case req.Amount.IsZero():
+		// Nothing to accrue. Recording it would cost four history events and
+		// move no money, which is a line on the invoice that means nothing.
+		return temporal.NewApplicationError(
+			"amount must not be zero", ErrTypeInvalidItem)
 	}
 
 	// A key already on the bill is refused, the same way a second create for an

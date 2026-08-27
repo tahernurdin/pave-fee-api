@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -412,6 +413,56 @@ func TestBillWorkflow_UpdateRejectsAMissingID(t *testing.T) {
 	require.False(t, keyless.accepted)
 	require.Equal(t, ErrTypeInvalidItem, keyless.errType())
 	require.Empty(t, inv.Bill.LineItems)
+}
+
+// The bounds that keep a bill's history finite are the workflow's to enforce,
+// not the API's.
+//
+// They used to live only in billing/validate.go, which meant they held on every
+// path except the one they exist to protect: an add sent straight to Temporal
+// with the CLI never passes through the endpoint, and history growth is what
+// eventually gets a bill terminated. Each of these arrives as an update so the
+// refusal is observable; the same validator runs on the signal path.
+func TestBillWorkflow_UpdateRejectsUnusableItemFields(t *testing.T) {
+	env := newTestEnv(t)
+
+	refusals := map[string]*addOutcome{
+		"overlong description": addAt(env, 1*time.Hour, "update-1", AddLineItemRequest{
+			ID:          "item-1",
+			Description: strings.Repeat("x", MaxDescriptionLen+1),
+			Amount:      usd(1999),
+		}),
+		"blank description": addAt(env, 2*time.Hour, "update-2", AddLineItemRequest{
+			ID: "item-2", Description: "   ", Amount: usd(1999),
+		}),
+		"overlong id": addAt(env, 3*time.Hour, "update-3", AddLineItemRequest{
+			ID: strings.Repeat("k", MaxItemIDLen+1), Description: "API calls", Amount: usd(1999),
+		}),
+		"id with whitespace": addAt(env, 4*time.Hour, "update-4", AddLineItemRequest{
+			ID: "key with spaces", Description: "API calls", Amount: usd(1999),
+		}),
+		"zero amount": addAt(env, 5*time.Hour, "update-5", AddLineItemRequest{
+			ID: "item-5", Description: "API calls", Amount: usd(0),
+		}),
+	}
+
+	signalAt(env, 6*time.Hour, CloseBillSignal, CloseBillRequest{})
+
+	env.ExecuteWorkflow(BillWorkflow, testInput(money.USD))
+	inv := completedInvoice(t, env)
+
+	for name, out := range refusals {
+		t.Run(name, func(t *testing.T) {
+			require.False(t, out.accepted, "should not have reached history")
+			require.Equal(t, ErrTypeInvalidItem, out.errType())
+		})
+	}
+
+	// Nothing got through, so the bill closes empty — and a rejected update
+	// writes no events at all, which is what stops a client hammering a bill
+	// with junk from growing its history.
+	require.Empty(t, inv.Bill.LineItems)
+	require.True(t, inv.Bill.Total.IsZero())
 }
 
 // Requirement 6: a bill is denominated in one currency, and an item in another
