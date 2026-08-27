@@ -164,10 +164,10 @@ type ListBillsParams struct {
 // workflows maintain.
 //
 // Total is present only for a closed bill, where it is the figure that was
-// charged. An open bill accrues items as signals to its workflow, and the
-// projection learns the running total only when the bill seals — so rather than
-// report a stale zero, a listing reports nothing and GET /bills/:id answers
-// with the live figure. Line items are never in a listing either.
+// charged. An open bill's items accrue inside its workflow, and the projection
+// learns the running total only when the bill seals — so rather than report a
+// stale zero, a listing reports nothing and GET /bills/:id answers with the
+// live figure. Line items are never in a listing either.
 //
 // Status is only ever "open" or "closed": a bill whose charge is still in
 // flight reads as open, because its invoice is not final yet.
