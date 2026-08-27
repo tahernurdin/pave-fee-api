@@ -104,18 +104,27 @@ type AddLineItemParams struct {
 	Currency string `json:"currency"`
 }
 
-// AddLineItemResponse is returned with 202 Accepted.
+// AddLineItemResponse is returned with 200 OK.
 //
-// 202 rather than 201 is deliberate: adding an item sends a Temporal signal,
-// and a signal is acknowledged by the server before the workflow has processed
-// it. The item is guaranteed to be durably recorded and to be applied, but it
-// may not be on the bill the instant this response is read. Claiming 201
-// Created would be a small lie; GET the bill to observe the item.
+// This endpoint used to answer 202, and that was the honest code at the time:
+// an item was sent as a signal, which the server acknowledges before the
+// workflow has looked at it, so "accepted, and will be applied" was the most
+// that could be claimed. It is now sent as an update and this response is
+// written after the workflow has applied it, so there is no longer a gap
+// between accepted and on the bill for a 202 to describe.
 type AddLineItemResponse struct {
 	BillID string `json:"bill_id"`
+
+	// ItemID is the idempotency key the item was accrued under — the one
+	// supplied, or the one generated when the client supplied none.
 	ItemID string `json:"item_id"`
 
-	HTTPStatus int `json:"-" encore:"httpstatus"`
+	// Item is the line item as the bill now holds it, which is not merely the
+	// request echoed back: AddedAt is the workflow's clock, and a repeat of an
+	// earlier add returns the item accrued the first time rather than this
+	// request's figures. Comparing the two is how a caller tells a duplicate
+	// key from a fresh item.
+	Item LineItem `json:"item"`
 }
 
 // GetBillResponse describes a bill. Charge is present only once the bill is

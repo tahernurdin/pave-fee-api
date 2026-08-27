@@ -13,11 +13,50 @@ import (
 // duplicated as string literals in the service package.
 const (
 	// AddLineItemSignal carries an AddLineItemRequest.
+	//
+	// Superseded by AddLineItemUpdate, and kept for two reasons: bills opened
+	// before the update handler existed may still be signalled by a caller that
+	// has not moved, and an operator signalling the workflow directly with the
+	// Temporal CLI is a supported way in.
 	AddLineItemSignal = "add-line-item"
+
+	// AddLineItemUpdate carries the same AddLineItemRequest as an update rather
+	// than a signal, and returns the LineItem that was accrued.
+	//
+	// The difference that matters is that an update can refuse. Its validator
+	// runs before anything is written to history, so a closed bill or a currency
+	// mismatch reaches the caller as an error instead of a log line nobody
+	// reads. A signal is acknowledged by the server before the workflow has
+	// looked at it, and by then there is no one left to answer.
+	//
+	// It shares the signal's name deliberately: signal and update names are
+	// separate namespaces at the Temporal server, and this is one operation with
+	// two transports rather than two operations.
+	AddLineItemUpdate = AddLineItemSignal
+
 	// CloseBillSignal carries a CloseBillRequest.
 	CloseBillSignal = "close-bill"
 	// GetBillQuery returns the live BillState.
 	GetBillQuery = "get-bill"
+)
+
+// Why an add can be refused.
+//
+// These are the ApplicationError types the update validator returns, and the
+// billing service maps them onto HTTP status codes — which makes them part of
+// the API's contract rather than log strings, and is why they are exported and
+// named here rather than spelled inline at the point of failure.
+//
+// The rules themselves stay in this package, in the workflow that owns the
+// invariants. The service translates the answer; it does not reach its own.
+const (
+	// ErrTypeClosedBill means the bill was no longer open. Requirement 4.
+	ErrTypeClosedBill = "ClosedBill"
+	// ErrTypeCurrencyMismatch means the item's currency was not the bill's.
+	ErrTypeCurrencyMismatch = "CurrencyMismatch"
+	// ErrTypeInvalidItem covers the request being unusable on its own terms: no
+	// idempotency key, or an amount that cannot be added to the running total.
+	ErrTypeInvalidItem = "InvalidLineItem"
 )
 
 // WorkflowType is the registered name of BillWorkflow.
@@ -132,12 +171,18 @@ func (in BillInput) validate() error {
 	return nil
 }
 
-// AddLineItemRequest is the add-line-item signal payload.
+// AddLineItemRequest is the add-line-item payload, for both the signal and the
+// update.
 //
-// ID is a required idempotency key. Signal delivery is at-least-once, so the
-// same signal can arrive twice; the workflow dedupes on this field. The API
-// generates an ID when the client does not supply one, which keeps the workflow
-// free of non-deterministic ID generation.
+// ID is a required idempotency key. Delivery is at-least-once on either
+// transport, so the same add can arrive twice; the workflow dedupes on this
+// field alone. A key identifies an operation, so a repeat is answered with the
+// item already accrued rather than counted again — and a client that reuses a
+// key for a different fee is taken at its word, since the alternative is this
+// workflow second-guessing a contract the caller owns.
+//
+// The API generates an ID when the client does not supply one, which keeps the
+// workflow free of non-deterministic ID generation.
 type AddLineItemRequest struct {
 	ID          string      `json:"id"`
 	Description string      `json:"description"`

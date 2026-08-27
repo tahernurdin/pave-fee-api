@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 
 	"encore.app/money"
@@ -93,6 +95,59 @@ func signalAt(env *testsuite.TestWorkflowEnvironment, after time.Duration, name 
 	env.RegisterDelayedCallback(func() {
 		env.SignalWorkflow(name, payload)
 	}, after)
+}
+
+// addOutcome records what an update did: accrued the item, or refused it.
+//
+// Exactly one of item or err is set, which is the distinction the signal path
+// could never surface — it had only a log line either way.
+type addOutcome struct {
+	item     LineItem
+	err      error
+	accepted bool
+}
+
+// errType reports the ApplicationError type a refusal carried, which is what
+// the billing service switches on to pick an HTTP status. Empty when the update
+// was not refused, or was refused by something that is not an application error.
+func (o addOutcome) errType() string {
+	var appErr *temporal.ApplicationError
+	if errors.As(o.err, &appErr) {
+		return appErr.Type()
+	}
+	return ""
+}
+
+// addAt schedules an add-line-item update on the mock clock, the way signalAt
+// schedules a signal, and returns where its outcome will be recorded.
+//
+// The pointer is filled in when the update runs rather than when this returns,
+// so read it only after ExecuteWorkflow.
+func addAt(env *testsuite.TestWorkflowEnvironment, after time.Duration, updateID string, req AddLineItemRequest) *addOutcome {
+	var out addOutcome
+	env.RegisterDelayedCallback(func() {
+		env.UpdateWorkflow(AddLineItemUpdate, updateID, &testsuite.TestUpdateCallback{
+			OnAccept: func() { out.accepted = true },
+			OnReject: func(err error) { out.err = err },
+			OnComplete: func(result any, err error) {
+				if err != nil {
+					out.err = err
+					return
+				}
+				// The test environment hands the handler's return value straight
+				// through rather than encoding it, so this is the concrete type
+				// the handler declared. A real server would encode it; nothing
+				// under test depends on which.
+				item, ok := result.(LineItem)
+				if !ok {
+					out.err = fmt.Errorf("update returned %T, want LineItem", result)
+					return
+				}
+				out.item = item
+			},
+		}, req)
+	}, after)
+	return &out
 }
 
 // expectCharge mocks ChargeBill to succeed, capturing the request it was given.
@@ -219,6 +274,143 @@ func TestBillWorkflow_DedupesRepeatedLineItemID(t *testing.T) {
 	require.Len(t, inv.Bill.LineItems, 1)
 	require.Equal(t, usd(1999), inv.Bill.Total)
 	require.Equal(t, "API calls", inv.Bill.LineItems[0].Description)
+}
+
+// The update path accrues exactly as the signal path does, and additionally
+// hands the caller back what it accrued. AddedAt is the interesting field: it
+// is the workflow's clock, so it is something the API could not have invented.
+func TestBillWorkflow_UpdateAccruesAndReturnsTheItem(t *testing.T) {
+	env := newTestEnv(t)
+
+	var charged ChargeRequest
+	expectCharge(env, &charged)
+
+	added := addAt(env, 1*time.Hour, "update-1",
+		AddLineItemRequest{ID: "item-1", Description: "API calls", Amount: usd(1999)})
+	signalAt(env, 2*time.Hour, CloseBillSignal, CloseBillRequest{})
+
+	env.ExecuteWorkflow(BillWorkflow, testInput(money.USD))
+	inv := completedInvoice(t, env)
+
+	require.True(t, added.accepted, "update was not accepted")
+	require.NoError(t, added.err)
+	require.Equal(t, "item-1", added.item.ID)
+	require.Equal(t, usd(1999), added.item.Amount)
+	require.Equal(t, testPeriodStart.Add(1*time.Hour), added.item.AddedAt)
+
+	require.Len(t, inv.Bill.LineItems, 1)
+	require.Equal(t, usd(1999), inv.Bill.Total)
+}
+
+// The same add arriving twice is answered with the item accrued the first time,
+// not refused and not counted again.
+//
+// This is what makes deduping on the id alone safe to expose over a synchronous
+// API: the caller is told what the bill actually holds, so a repeat is
+// distinguishable from a fresh add without the workflow having to police the
+// caller's use of its own idempotency keys.
+func TestBillWorkflow_UpdateAnswersARepeatWithTheAccruedItem(t *testing.T) {
+	env := newTestEnv(t)
+
+	var charged ChargeRequest
+	expectCharge(env, &charged)
+
+	item := AddLineItemRequest{ID: "item-1", Description: "API calls", Amount: usd(1999)}
+	first := addAt(env, 1*time.Hour, "update-1", item)
+	repeat := addAt(env, 2*time.Hour, "update-2", item)
+
+	// Same key, different amount: still the same operation as far as the key is
+	// concerned, so the bill keeps what it accrued and says so.
+	reused := addAt(env, 3*time.Hour, "update-3",
+		AddLineItemRequest{ID: "item-1", Description: "API calls", Amount: usd(5000)})
+	signalAt(env, 4*time.Hour, CloseBillSignal, CloseBillRequest{})
+
+	env.ExecuteWorkflow(BillWorkflow, testInput(money.USD))
+	inv := completedInvoice(t, env)
+
+	require.NoError(t, repeat.err)
+	require.NoError(t, reused.err)
+	require.Equal(t, first.item, repeat.item, "a repeat must return the accrued item")
+	require.Equal(t, first.item, reused.item, "a reused key must return the accrued item")
+	require.Equal(t, usd(1999), reused.item.Amount, "the bill keeps the amount it accrued")
+
+	require.Len(t, inv.Bill.LineItems, 1)
+	require.Equal(t, usd(1999), inv.Bill.Total)
+}
+
+// Requirement 4, and the reason this path exists at all: between the seal and
+// the workflow completing, the bill is the only thing that knows it is closing.
+// The validator refuses the add and the caller is told why, where a signal could
+// only have been logged.
+func TestBillWorkflow_UpdateRejectsAClosedBill(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Hold the charge open so the update lands while the bill is closing rather
+	// than after the workflow has completed.
+	env.OnActivity(ChargeBill, mock.Anything, mock.Anything).Return(
+		func(ctx context.Context, req ChargeRequest) (*ChargeReceipt, error) {
+			return &ChargeReceipt{Reference: "ch_test"}, nil
+		}).After(2 * time.Hour)
+
+	signalAt(env, 1*time.Hour, AddLineItemSignal,
+		AddLineItemRequest{ID: "item-1", Description: "API calls", Amount: usd(1999)})
+	signalAt(env, 2*time.Hour, CloseBillSignal, CloseBillRequest{})
+	late := addAt(env, 3*time.Hour, "update-late",
+		AddLineItemRequest{ID: "item-2", Description: "Too late", Amount: usd(500)})
+
+	env.ExecuteWorkflow(BillWorkflow, testInput(money.USD))
+	inv := completedInvoice(t, env)
+
+	require.False(t, late.accepted, "a late add must not be accepted")
+	require.Error(t, late.err)
+	require.Equal(t, ErrTypeClosedBill, late.errType())
+
+	require.Len(t, inv.Bill.LineItems, 1, "the late item must not be on the invoice")
+	require.Equal(t, usd(1999), inv.Bill.Total)
+}
+
+// Requirement 6 over the update path: the mismatch is refused before anything
+// reaches history, and the caller is told which currency the bill is in.
+func TestBillWorkflow_UpdateRejectsACurrencyMismatch(t *testing.T) {
+	env := newTestEnv(t)
+
+	var charged ChargeRequest
+	expectCharge(env, &charged)
+
+	addAt(env, 1*time.Hour, "update-1",
+		AddLineItemRequest{ID: "item-1", Description: "API calls", Amount: usd(1999)})
+	mismatched := addAt(env, 2*time.Hour, "update-2",
+		AddLineItemRequest{ID: "item-2", Description: "Tbilisi support", Amount: gel(5000)})
+	signalAt(env, 3*time.Hour, CloseBillSignal, CloseBillRequest{})
+
+	env.ExecuteWorkflow(BillWorkflow, testInput(money.USD))
+	inv := completedInvoice(t, env)
+
+	require.False(t, mismatched.accepted)
+	require.Equal(t, ErrTypeCurrencyMismatch, mismatched.errType())
+
+	require.Len(t, inv.Bill.LineItems, 1)
+	require.Equal(t, usd(1999), inv.Bill.Total)
+}
+
+// An add with no idempotency key cannot be deduped, so it is refused rather than
+// accrued under a key that would collide with the next one.
+func TestBillWorkflow_UpdateRejectsAMissingID(t *testing.T) {
+	env := newTestEnv(t)
+
+	var charged ChargeRequest
+	expectCharge(env, &charged)
+
+	keyless := addAt(env, 1*time.Hour, "update-1",
+		AddLineItemRequest{Description: "API calls", Amount: usd(1999)})
+	signalAt(env, 2*time.Hour, CloseBillSignal, CloseBillRequest{})
+
+	env.ExecuteWorkflow(BillWorkflow, testInput(money.USD))
+	inv := completedInvoice(t, env)
+
+	require.False(t, keyless.accepted)
+	require.Equal(t, ErrTypeInvalidItem, keyless.errType())
+	require.Empty(t, inv.Bill.LineItems)
 }
 
 // Requirement 6: a bill is denominated in one currency, and an item in another

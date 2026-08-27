@@ -36,14 +36,15 @@ closed: you are writing to a database and publishing an event, and those two wri
 
 Modelling the bill as a workflow removes the problem rather than solving it:
 
-- **The line items are the workflow's state.** A signal is durably recorded by the Temporal server
+- **The line items are the workflow's state.** An add is durably recorded by the Temporal server
   before it is acknowledged, and the workflow's in-memory state is reconstructed by replaying those
-  signals. There is no second copy to fall out of step.
+  records. There is no second copy to fall out of step.
 - **The invoice is the workflow's return value.** Closing a bill signals it, and the caller reads the
   result. No polling, no eventually-consistent read, no "is the invoice ready yet".
-- **"Reject items on a closed bill" is nearly free.** Closing completes the workflow, and signalling a
-  completed workflow fails at the server. A late item cannot be silently swallowed even if every
-  layer of our own validation were removed.
+- **"Reject items on a closed bill" is nearly free.** Closing completes the workflow, and an add
+  aimed at a completed workflow fails at the server. A late item cannot be silently swallowed even
+  if every layer of our own validation were removed. In the window between the seal and that
+  completion the bill answers for itself, through the update's validator.
 - **End of period is a durable timer**, not a cron job that has to find the bills that need closing.
   A bill knows when its own period ends and closes itself.
 - **The history is the audit log.** Every item, every signal, every charge attempt is in the workflow
@@ -86,13 +87,15 @@ goes away.
                   │  health.go     is anything executing?    │
                   │  billing.go    client, graceful shutdown │
                   └───────┬──────────────────────────▲───────┘
-                          │ signal / query / start   │ workflow result
+                          │ update / signal / query  │ workflow result
+                          │ / start                  │
                           ▼                          │
                   ┌──────────────────────────────────┴───────┐
                   │  Temporal server (dev: SQLite)           │
                   │                                          │
                   │   workflow id = bill::{customer}::{CCY}::{YYYY-MM}
-                  │   ├── signal  add-line-item              │
+                  │   ├── update  add-line-item  (accept/reject + result)
+                  │   ├── signal  add-line-item  (legacy, still handled)
                   │   ├── signal  close-bill                 │
                   │   ├── query   get-bill                   │
                   │   └── timer   → period end               │
@@ -144,7 +147,7 @@ billing/              the request side
 ├── health.go         WorkerHealth — is anything polling the queue we publish to?
 ├── validate.go       every validation rule, as free functions; AddLineItemParams
 │                     also gets a Validate(), so Encore rejects a malformed item
-│                     before the handler queries Temporal
+│                     before the handler spends a round trip on Temporal
 ├── store.go          the projection's database and migrations, the page-token
 │                     codec, and the mapping from stored rows to wire types.
 │                     Reads only — the writer is in the other service
@@ -267,7 +270,7 @@ encore test ./...   # all tests
 |---|---|---|---|
 | `POST` | `/bills` | Open a bill | **201** |
 | `GET` | `/bills/:id` | Read a bill, open or closed | 200 |
-| `POST` | `/bills/:id/items` | Accrue a line item | **202** |
+| `POST` | `/bills/:id/items` | Accrue a line item | 200 |
 | `POST` | `/bills/:id/close` | Close and return the invoice | 200 |
 | `GET` | `/bills` | List bills | 200 |
 
@@ -318,8 +321,9 @@ what `POST /bills/:id/close` is for.
   "amount_minor_units": 1999, "currency": "USD" }
 ```
 
-`id` is an idempotency key. Signal delivery is at-least-once and the workflow dedupes on this key, so
-a retried add cannot double-charge. Omit it and the server generates one per call — which makes a
+`id` is an idempotency key. Delivery is at-least-once and the workflow dedupes on this key, so a
+retried add cannot double-charge: a repeat is answered with the item already accrued, which is how a
+caller tells one from a fresh add. Omit it and the server generates one per call — which makes a
 retry a second item.
 
 Negative `amount_minor_units` are allowed and represent a credit or adjustment.
@@ -351,7 +355,7 @@ curl -X POST $API/bills -H 'Content-Type: application/json' \
 {"code":"already_exists","message":"a USD bill already exists for customer \"cust_42\" in period 2026-08"}
 ```
 
-**Accrue fees** → `202` each
+**Accrue fees** → `200` each, carrying the item as the bill now holds it
 
 ```bash
 curl -X POST "$API/bills/$BILL/items" -H 'Content-Type: application/json' \
@@ -362,7 +366,10 @@ curl -X POST "$API/bills/$BILL/items" -H 'Content-Type: application/json' \
   -d '{"description":"Loyalty credit","amount_minor_units":-99,"currency":"USD"}'
 ```
 ```json
-{"bill_id":"bill::cust_42::USD::2026-08","item_id":"1e0ae2b3-95c0-43c9-b590-ce9fa2202811"}
+{"bill_id":"bill::cust_42::USD::2026-08","item_id":"1e0ae2b3-95c0-43c9-b590-ce9fa2202811",
+  "item":{"id":"1e0ae2b3-95c0-43c9-b590-ce9fa2202811","description":"API calls",
+    "amount":{"minor_units":1999,"display":"19.99","currency":"USD"},
+    "added_at":"2026-08-26T02:26:41.183422Z"}}
 ```
 
 **A GEL fee on a USD bill** → `400`
@@ -479,11 +486,29 @@ error.
 
 ## API semantics
 
-**`POST /bills/:id/items` returns `202 Accepted`, not `201 Created`.** Adding an item sends a Temporal
-signal. The server durably records it before acknowledging, so the item *will* be applied — but it
-may not be on the bill the instant the response is read. 202 is what "accepted, durably, and will be
-applied" means. Claiming 201 would be a small lie, and `GET /bills/:id` is the way to observe the
-item.
+**`POST /bills/:id/items` returns `200`, and the item comes back with it.** Adding an item is a
+Temporal **Update**: durably recorded like a signal, but the workflow's own validator accepts or
+refuses it and the handler's return value comes back on the same call. So the response is written
+after the item is on the bill, and it carries that item — including `added_at`, which is the
+workflow's clock and not something the API could have invented.
+
+This endpoint used to answer `202`, and that was the honest code at the time. An item was sent as a
+signal, and a signal is acknowledged by the Temporal server before the workflow has looked at it, so
+"accepted, durably, and will be applied" was the most that could be claimed. The transport changed
+underneath the contract; the 202 did not become wrong so much as stop being necessary.
+
+**Adding an item costs one round trip, and needs no query.** The bill's currency is the third segment
+of its own id, so `AddLineItem` parses it out of the path rather than asking the workflow for it.
+That matters for more than latency: a query is dispatched to a worker and cannot be answered unless
+one is polling, so reading before writing would have made the *write* path depend on worker
+liveness. An update does not.
+
+**A repeated add returns the item already accrued.** The workflow dedupes on the item id alone — a
+key identifies an operation, and a caller reusing one for a different fee has broken its own side of
+that contract rather than found a bug in the bill. The response is what makes this safe to expose
+synchronously: a repeat comes back with what the bill actually holds, so a caller comparing it
+against what it sent can tell a duplicate key from a fresh item. The workflow also logs a warning
+when a reused key arrives with a different amount, so the case is greppable rather than invisible.
 
 **`POST /bills/:id/close` is idempotent.** Closing an already-closed bill is the same request arriving
 twice, not an error. It returns the invoice produced the first time.
@@ -496,7 +521,7 @@ for as long as collecting the money takes, and that cost is real: see
 nothing.
 
 **Encore specifics.** Typed Encore endpoints return 200 unless a response field carries the
-`encore:"httpstatus"` tag, so 201 and 202 are explicit. And Encore's `errs` code table has **no 422** —
+`encore:"httpstatus"` tag, so the 201 on create is explicit. And Encore's `errs` code table has **no 422** —
 `InvalidArgument`, `FailedPrecondition` and `OutOfRange` all map to 400 — so a currency mismatch is
 `400 invalid_argument` rather than the 422 that would otherwise be idiomatic.
 
@@ -696,11 +721,15 @@ Each line item costs four events. From
 `POST /bills/:id/items`:
 
 ```
-13  WORKFLOW_EXECUTION_SIGNALED     the item arrives
-14  WORKFLOW_TASK_SCHEDULED         a worker is told there is work
-15  WORKFLOW_TASK_STARTED           one picks it up
-16  WORKFLOW_TASK_COMPLETED         applyLineItem has run
+13  WORKFLOW_EXECUTION_UPDATE_ACCEPTED   the item arrives and passes the validator
+14  WORKFLOW_TASK_SCHEDULED              a worker is told there is work
+15  WORKFLOW_TASK_STARTED                one picks it up
+16  WORKFLOW_EXECUTION_UPDATE_COMPLETED  applyLineItem has run, and its result
+                                         goes back to the caller
 ```
+
+An add that the validator *rejects* writes nothing at all — a rejection is not recorded — so a client
+hammering a closed bill cannot grow its history.
 
 Items arriving in a burst share a workflow task, so the amortised cost falls toward one event each,
 but four is the worst case and the honest one to plan against. Temporal suggests continuing as new
@@ -812,8 +841,11 @@ Encore and run under plain `go test` too.
   negative amounts as credits, and decimal rendering at `MaxInt64`/`MinInt64`.
 - **`workflow`** — the state machine under Temporal's in-memory test environment. No server,
   no Encore, and a mock clock, so a month-long durable timer fires instantly. Covers: accrue and
-  close with the right total and items; dedupe on a repeated item id; currency mismatch dropped;
-  items rejected on a sealed bill; the timer closing the bill with `period_end`; the live query
+  close with the right total and items; dedupe on a repeated item id, over both the signal and the
+  update, with the update answering a repeat with the item already accrued; the update refusing a
+  closed bill, a currency mismatch and a missing id, each with the error type the API maps to a
+  status; currency mismatch dropped on the signal path; the timer closing the bill with
+  `period_end`; the live query
   mid-flight; zero total skipping the charge; and a failed charge still producing a closed bill.
   The projection is covered here too — that both writes happen and carry the right contents, that a
   failed opening write does not harm the bill, and that a failed invoice write refuses to let the
@@ -826,6 +858,11 @@ Encore and run under plain `go test` too.
   close from the durable timer (`TIMER_FIRED` rather than `TIMER_CANCELED`), and a zero-total bill that
   skips the charge activity entirely. Replay executes no activities and needs no server, so these run
   under plain `go test` like the rest of the package.
+
+  All three are signal-driven, captured before line items moved to Update, and they are kept that
+  way deliberately: they are the evidence that a bill opened under the old code still replays under
+  the new. Registering an update handler issues no commands, which is why adding one leaves these
+  passing — and why that had to be verified rather than assumed.
 
   Verified to actually catch a break, rather than passing vacuously: inserting one extra activity call
   near the top of `BillWorkflow` fails all three fixtures. To capture a new one:
@@ -841,15 +878,20 @@ Encore and run under plain `go test` too.
 - **`billing/validate_test.go`** — every validation rule and the error code it produces, called
   directly as free functions.
 - **`billing/api_test.go`** — the endpoints themselves, over a fake Temporal client. The service
-  depends on a seven-method `temporalClient` interface rather than on `client.Client`, so a test can
-  construct a `Service` by hand and drive the branches a real server will not produce on demand: a
-  signal landing on a workflow that completed a millisecond earlier (409, not 404), the
-  `NotFound`/`Describe` dance that makes closing idempotent, a bill whose workflow was terminated by an
-  operator, and the full Temporal-error-to-HTTP-code table. Encore does not intercept a method call on
-  a hand-built struct, so `initService` never runs and nothing is dialled.
+  depends on an eight-method `temporalClient` interface rather than on `client.Client`, so a test can
+  construct a `Service` by hand and drive the branches a real server will not produce on demand: an
+  add landing on a workflow that completed a millisecond earlier (409, not 404), each refusal the
+  update's validator can return mapped to its status, the `NotFound`/`Describe` dance that makes
+  closing idempotent, a bill whose workflow was terminated by an operator, and the full
+  Temporal-error-to-HTTP-code table. Encore does not intercept a method call on a hand-built struct,
+  so `initService` never runs and nothing is dialled.
 
-  Also verified to bite: removing the branch that turns a signal `NotFound` into a 409 fails exactly
-  one test, with `error code = unavailable, want aborted`.
+  One test asserts an absence: the fake fails any call a test has not wired, so leaving
+  `queryWorkflow` unset is what pins "adding an item does not read the bill first". A reintroduced
+  read-before-write fails by name rather than as a latency regression nobody measures.
+
+  Also verified to bite: removing the branch that turns an add's `NotFound` into a 409 fails exactly
+  one test, with `error code = not_found, want aborted`.
 - **`billing/health_test.go`** — the same fake, for the case the [split](#two-services) created:
   Temporal answering perfectly well and reporting nobody polling. That is the one state no other test
   can distinguish from a healthy system, and the fake is the only way to produce it on demand. Also
@@ -859,15 +901,13 @@ Encore and run under plain `go test` too.
 
 ## Known limitations
 
-- **A small race on item adds, and it is not fully closed.** The endpoint queries the bill for its
-  currency and status, then signals. If the bill closes in between there are two cases. Once the
-  workflow has *completed*, Temporal reports the signal as `NotFound` and the endpoint correctly
-  answers 409. But in the narrow window where the bill is sealed and the charge is still running, the
-  signal succeeds at the server and the caller gets a 202 for an item the workflow then rejects. The
-  workflow drains and logs those rather than discarding them silently, so the rejection is visible in
-  the history — but the HTTP response was optimistic. Closing this properly needs Temporal's Update
-  API, where the workflow itself accepts or rejects in one atomic call.
-- **`GET` after `POST /items` may not show the item yet.** That is what 202 is telling you.
+- **Adds need a worker, where they used not to.** This is the trade the Update migration made, and it
+  is worth stating plainly. A signal is durable at the Temporal server whether or not anything is
+  polling the task queue; an update is dispatched to a worker, so with every `billingworker` down an
+  add fails rather than being buffered into history. In exchange the caller learns the outcome — the
+  old shape had to query first anyway, which needed a worker too, so nothing was actually given up.
+  Adds are still safe to retry, and `GET /billing/worker-health` is the check that says whether one
+  is listening.
 - **Closing early makes the rest of the month unbillable for that customer and currency.** Adds are
   409 because the workflow has completed, and a fresh create is 409 because the derived period names
   the same month. Deliberate rather than accidental — see [Design decisions](#design-decisions) on a
@@ -941,13 +981,13 @@ Encore and run under plain `go test` too.
 | # | Requirement | Where |
 |---|---|---|
 | 1 | Create a new bill | `POST /bills` → starts `BillWorkflow` |
-| 2 | Add a line item to an open bill | `POST /bills/:id/items` → `add-line-item` signal |
+| 2 | Add a line item to an open bill | `POST /bills/:id/items` → `add-line-item` update |
 | 3a | Closing indicates the total charged | `Invoice.bill.total`, maintained incrementally as items accrue |
 | 3b | Closing indicates all line items charged | `Invoice.bill.line_items` |
-| 4 | Reject line items once closed | Workflow completes on close, so the signal fails → 409; plus an in-workflow guard for the closing race |
+| 4 | Reject line items once closed | Workflow completes on close, so the update fails → 409; and while it is closing, the update's validator refuses it → 409 |
 | 5 | Query open and closed bills | `GET /bills/:id` (projection for closed, query handler for open), `GET /bills` (projection) |
 | 6 | Handle GEL and USD | `money`, one currency per bill, enforced at the API and again in the workflow |
 | — | Use Encore and a local Temporal | Encore service + Temporal CLI dev server |
-| — | Use Temporal signals | `add-line-item`, `close-bill` |
+| — | Use Temporal signals | `close-bill`; `add-line-item` is registered as both a signal and an update, and the endpoint uses the update so the bill can refuse an item |
 | — | Readme | this file |
 | — | Unit tests | `encore test ./...` |

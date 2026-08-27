@@ -214,7 +214,7 @@ type lineItemFields struct {
 
 // parseLineItemFields applies every rule that needs only the request itself,
 // which is what lets those rules run in Validate before the API layer spends a
-// Temporal query discovering the bill's currency.
+// round trip to Temporal on a body that cannot be accepted.
 func parseLineItemFields(params *AddLineItemParams) (lineItemFields, error) {
 	if params == nil {
 		return lineItemFields{}, errs.B().Code(errs.InvalidArgument).Msg("missing request body").Err()
@@ -258,20 +258,20 @@ func parseLineItemFields(params *AddLineItemParams) (lineItemFields, error) {
 // package, but Encore type-asserts the request payload for it and calls it
 // after deserialising the body, before the handler.
 //
-// This is the one request type that earns a hook. AddLineItem has to query
-// Temporal for the bill's currency before it can finish validating, so running
-// the bill-independent rules here spares that round-trip on a malformed body.
-// CreateBill and ListBills validate as their first statement, so a hook on
-// those types would only do the same work twice — which is why they have none.
+// This is the one request type that earns a hook. AddLineItem reaches Temporal
+// to apply the item, and a body that was never going to be accepted should not
+// cost a round trip to find that out. CreateBill and ListBills validate as their
+// first statement, so a hook on those types would only do the same work twice —
+// which is why they have none.
 //
 // Only the bill-independent rules can live here; the currency match needs the
-// bill, and stays in ParseLineItem.
+// bill's own currency, and stays in ParseLineItem.
 func (p *AddLineItemParams) Validate() error {
 	_, err := parseLineItemFields(p)
 	return err
 }
 
-// ParseLineItem turns an add-item request into the signal payload. It is
+// ParseLineItem turns an add-item request into the update payload. It is
 // parseLineItemFields plus the two things that need context the request does
 // not carry: the bill's currency, and an id to fall back on.
 //

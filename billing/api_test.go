@@ -43,9 +43,44 @@ type fakeTemporal struct {
 	executeWorkflow func(context.Context, client.StartWorkflowOptions, any, ...any) (client.WorkflowRun, error)
 	getWorkflow     func(context.Context, string, string) client.WorkflowRun
 	signalWorkflow  func(context.Context, string, string, string, any) error
+	updateWorkflow  func(context.Context, client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error)
 	queryWorkflow   func(context.Context, string, string, string, ...any) (converter.EncodedValue, error)
 	describe        func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error)
 	describeQueue   func(context.Context, string, enums.TaskQueueType) (*workflowservice.DescribeTaskQueueResponse, error)
+}
+
+// updateResult is the fake's stand-in for an update outcome: a handle whose Get
+// either decodes item into the caller's pointer or returns err.
+//
+// Real rejections arrive from the server through the handle rather than from
+// UpdateWorkflow itself, so a test that wants to exercise a validator's refusal
+// has to put the error here — which is also what the endpoint has to get right.
+type updateResult struct {
+	item workflow.LineItem
+	err  error
+}
+
+func (u updateResult) WorkflowID() string { return testBillID }
+func (u updateResult) RunID() string      { return "run-1" }
+func (u updateResult) UpdateID() string   { return "update-1" }
+
+func (u updateResult) Get(_ context.Context, valuePtr any) error {
+	if u.err != nil {
+		return u.err
+	}
+	if out, ok := valuePtr.(*workflow.LineItem); ok {
+		*out = u.item
+	}
+	return nil
+}
+
+var _ client.WorkflowUpdateHandle = updateResult{}
+
+// updatesWith wires the fake to return one outcome for any update.
+func updatesWith(result updateResult) func(context.Context, client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error) {
+	return func(context.Context, client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error) {
+		return result, nil
+	}
 }
 
 var _ temporalClient = (*fakeTemporal)(nil)
@@ -72,6 +107,14 @@ func (f *fakeTemporal) SignalWorkflow(ctx context.Context, workflowID, runID, si
 		f.t.Fatal("unexpected call to SignalWorkflow")
 	}
 	return f.signalWorkflow(ctx, workflowID, runID, signalName, arg)
+}
+
+func (f *fakeTemporal) UpdateWorkflow(ctx context.Context, opts client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error) {
+	if f.updateWorkflow == nil {
+		f.t.Helper()
+		f.t.Fatal("unexpected call to UpdateWorkflow")
+	}
+	return f.updateWorkflow(ctx, opts)
 }
 
 func (f *fakeTemporal) QueryWorkflow(ctx context.Context, workflowID, runID, queryType string, args ...any) (converter.EncodedValue, error) {
@@ -216,38 +259,42 @@ func TestCreateBillRejectsADuplicatePeriod(t *testing.T) {
 	}
 }
 
-// Requirement 4, the path the API can see: the bill is already sealed when the
-// item arrives, so the query alone is enough to refuse it.
+// Requirement 4, as the bill itself reports it: sealed and still collecting, so
+// the update's validator refuses it and the endpoint has to turn that refusal
+// into 409 rather than letting it fall through to the generic 500.
 func TestAddLineItemRejectsASealedBill(t *testing.T) {
 	t.Parallel()
 
-	sealed := openBill()
-	sealed.Status = workflow.StatusClosing
-
 	svc := serviceWith(t, &fakeTemporal{
-		queryWorkflow: func(context.Context, string, string, string, ...any) (converter.EncodedValue, error) {
-			return encodedState{state: sealed}, nil
-		},
+		updateWorkflow: updatesWith(updateResult{
+			err: temporal.NewApplicationError(
+				"bill is closing and can no longer accept line items",
+				workflow.ErrTypeClosedBill),
+		}),
 	})
 
 	_, err := svc.AddLineItem(context.Background(), testBillID, validItem())
+
 	requireCode(t, err, errs.Aborted)
+	if meta := errs.Meta(err); meta["status"] != string(workflow.StatusClosing) {
+		t.Errorf("error metadata = %v, want the bill reported closing", meta)
+	}
 }
 
-// The race the README documents, and the reason AddLineItem inspects the signal
-// error at all. The bill was open when queried and completed before the signal
-// landed. Temporal reports that as NotFound — the same error an unknown bill
-// gives — and since we have just seen this bill exist, it can only mean it
-// closed underneath us. 409, not 404.
-func TestAddLineItemHandlesABillThatClosesUnderneathIt(t *testing.T) {
+// The other way a closed bill refuses an add, and the one no validator can
+// report: the workflow has *completed*, so there is nothing left to run one and
+// Temporal answers NotFound — the same error an unknown bill gives. Describe
+// tells them apart, and a bill that exists can only mean it closed. 409, not
+// 404.
+func TestAddLineItemRejectsACompletedBill(t *testing.T) {
 	t.Parallel()
 
 	svc := serviceWith(t, &fakeTemporal{
-		queryWorkflow: func(context.Context, string, string, string, ...any) (converter.EncodedValue, error) {
-			return encodedState{state: openBill()}, nil
+		updateWorkflow: func(context.Context, client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error) {
+			return nil, serviceerror.NewNotFound("workflow execution already completed")
 		},
-		signalWorkflow: func(context.Context, string, string, string, any) error {
-			return serviceerror.NewNotFound("workflow execution already completed")
+		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+			return &workflowservice.DescribeWorkflowExecutionResponse{}, nil
 		},
 	})
 
@@ -259,23 +306,104 @@ func TestAddLineItemHandlesABillThatClosesUnderneathIt(t *testing.T) {
 	}
 }
 
-// A signal that fails for any other reason is infrastructure, not state: the
+// A bill that genuinely does not exist must stay a 404, so the Describe above
+// has to be believed in both directions.
+func TestAddLineItemReportsAnUnknownBill(t *testing.T) {
+	t.Parallel()
+
+	svc := serviceWith(t, &fakeTemporal{
+		updateWorkflow: func(context.Context, client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error) {
+			return nil, serviceerror.NewNotFound("no such execution")
+		},
+		describe: func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+			return nil, serviceerror.NewNotFound("no such execution")
+		},
+	})
+
+	_, err := svc.AddLineItem(context.Background(), testBillID, validItem())
+	requireCode(t, err, errs.NotFound)
+}
+
+// An update that fails for any other reason is infrastructure, not state: the
 // item was never recorded, so the caller should retry rather than be told the
 // bill is closed.
 func TestAddLineItemReportsAnUnreachableTemporal(t *testing.T) {
 	t.Parallel()
 
 	svc := serviceWith(t, &fakeTemporal{
-		queryWorkflow: func(context.Context, string, string, string, ...any) (converter.EncodedValue, error) {
-			return encodedState{state: openBill()}, nil
-		},
-		signalWorkflow: func(context.Context, string, string, string, any) error {
-			return errors.New("connection refused")
+		updateWorkflow: func(context.Context, client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error) {
+			return nil, errors.New("connection refused")
 		},
 	})
 
 	_, err := svc.AddLineItem(context.Background(), testBillID, validItem())
 	requireCode(t, err, errs.Unavailable)
+}
+
+// The property that pays for this endpoint's shape: the bill's currency comes
+// out of its id, so adding an item costs exactly one call to Temporal.
+//
+// The fake fails on any call a test has not wired, so leaving queryWorkflow nil
+// is the assertion — a reintroduced read-before-write fails here by name rather
+// than by a latency regression nobody measures.
+func TestAddLineItemDoesNotQueryTheBill(t *testing.T) {
+	t.Parallel()
+
+	accrued := workflow.LineItem{
+		ID:          "item-1",
+		Description: "API calls",
+		Amount:      money.Money{Amount: 1999, Currency: money.USD},
+		AddedAt:     time.Date(2026, 8, 26, 2, 27, 0, 0, time.UTC),
+	}
+
+	var sent client.UpdateWorkflowOptions
+	svc := serviceWith(t, &fakeTemporal{
+		updateWorkflow: func(_ context.Context, opts client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error) {
+			sent = opts
+			return updateResult{item: accrued}, nil
+		},
+	})
+
+	resp, err := svc.AddLineItem(context.Background(), testBillID, validItem())
+	if err != nil {
+		t.Fatalf("AddLineItem: %v", err)
+	}
+
+	if sent.WorkflowID != testBillID || sent.UpdateName != workflow.AddLineItemUpdate {
+		t.Errorf("update = %q on %q, want %q on %q",
+			sent.UpdateName, sent.WorkflowID, workflow.AddLineItemUpdate, testBillID)
+	}
+	if sent.WaitForStage != client.WorkflowUpdateStageCompleted {
+		t.Errorf("WaitForStage = %v, want Completed: anything earlier returns before "+
+			"the item is on the bill", sent.WaitForStage)
+	}
+
+	// The response carries what the workflow accrued, not the request echoed
+	// back. AddedAt is the proof: it is the workflow's clock, and the service
+	// never had it to invent.
+	if resp.Item.AddedAt != accrued.AddedAt {
+		t.Errorf("Item.AddedAt = %v, want the workflow's clock %v", resp.Item.AddedAt, accrued.AddedAt)
+	}
+	if resp.ItemID != accrued.ID {
+		t.Errorf("ItemID = %q, want %q", resp.ItemID, accrued.ID)
+	}
+}
+
+// A currency the bill does not use is refused by the workflow, and reaches the
+// caller as 400 rather than as an opaque failure.
+func TestAddLineItemMapsACurrencyMismatch(t *testing.T) {
+	t.Parallel()
+
+	svc := serviceWith(t, &fakeTemporal{
+		updateWorkflow: updatesWith(updateResult{
+			err: temporal.NewApplicationError(
+				"bill is denominated in USD; cannot add a GEL line item",
+				workflow.ErrTypeCurrencyMismatch),
+		}),
+	})
+
+	_, err := svc.AddLineItem(context.Background(), testBillID, validItem())
+	requireCode(t, err, errs.InvalidArgument)
 }
 
 // Closing an already-closed bill is the same request arriving twice, and must

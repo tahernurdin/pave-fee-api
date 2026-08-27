@@ -2,9 +2,9 @@
 // period, accrues line items onto it, and closes it into an invoice.
 //
 // Temporal is the system of record. Each bill is one BillWorkflow execution;
-// line items arrive as signals, an open bill's figures come from the workflow's
-// query handler, and closing the bill completes the workflow with the invoice
-// as its result.
+// line items arrive as updates, which the workflow accepts or refuses in one
+// atomic call, an open bill's figures come from the workflow's query handler,
+// and closing the bill completes the workflow with the invoice as its result.
 //
 // A SQL projection sits alongside it, holding sealed invoices and serving
 // listings. It is written only by the workflows themselves, through the
@@ -44,7 +44,7 @@ var (
 )
 
 // temporalClient is the slice of Temporal's client surface this service uses —
-// seven methods out of several dozen.
+// eight methods out of several dozen.
 //
 // Naming it is what makes the endpoints testable. The branches with the most
 // error-mapping logic are exactly the ones a real server will not produce on
@@ -60,6 +60,7 @@ type temporalClient interface {
 	ExecuteWorkflow(ctx context.Context, options client.StartWorkflowOptions, workflow any, args ...any) (client.WorkflowRun, error)
 	GetWorkflow(ctx context.Context, workflowID, runID string) client.WorkflowRun
 	SignalWorkflow(ctx context.Context, workflowID, runID, signalName string, arg any) error
+	UpdateWorkflow(ctx context.Context, options client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error)
 	QueryWorkflow(ctx context.Context, workflowID, runID, queryType string, args ...any) (converter.EncodedValue, error)
 	DescribeWorkflowExecution(ctx context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error)
 	DescribeTaskQueue(ctx context.Context, taskqueue string, taskqueueType enums.TaskQueueType) (*workflowservice.DescribeTaskQueueResponse, error)

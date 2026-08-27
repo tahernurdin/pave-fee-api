@@ -80,14 +80,17 @@ func persist(ctx workflow.Context, opts workflow.ActivityOptions, state *BillSta
 // BillWorkflow is one customer's bill for one billing period.
 //
 // The workflow *is* the bill: its state is the line items accrued so far, and
-// there is no database row shadowing it. It stays open, accepting
-// AddLineItemSignal, until either CloseBillSignal arrives or the durable timer
-// reaches the end of the period. It then seals the bill, attempts to collect
-// the money, and completes with the Invoice as its result.
+// there is no database row shadowing it. It stays open, accepting adds through
+// AddLineItemUpdate (or the older AddLineItemSignal), until either
+// CloseBillSignal arrives or the durable timer reaches the end of the period. It
+// then seals the bill, attempts to collect the money, and completes with the
+// Invoice as its result.
 //
 // Completing on close is what gives requirement 4 — rejecting line items on a
-// closed bill — almost for free: signalling a completed workflow fails at the
-// Temporal server, so a late add can never be silently swallowed.
+// closed bill — almost for free: an update or signal aimed at a completed
+// workflow fails at the Temporal server, so a late add can never be silently
+// swallowed. Between the seal and that completion the workflow answers for
+// itself, which is what the update validator is for.
 func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 	logger := workflow.GetLogger(ctx)
 
@@ -110,9 +113,14 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 		Total:       money.Zero(in.Currency),
 	}
 
-	// seen holds the idempotency keys of accepted line items. Signal delivery
-	// is at-least-once, so the same add can arrive more than once.
-	seen := make(map[string]struct{})
+	// seen indexes accepted line items by idempotency key, into state.LineItems.
+	// Delivery is at-least-once on both transports, so the same add can arrive
+	// more than once and has to collapse to one item.
+	//
+	// An index rather than a bare marker, because the update path answers a
+	// repeat with the item already accrued — and an index rather than a copy of
+	// that item, because the bill is already holding it.
+	seen := make(map[string]int)
 
 	// The query handler is registered before anything that can block, so the
 	// bill answers GetBillQuery from the instant it exists. Registering it after
@@ -122,6 +130,26 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 		return state.clone(), nil
 	}); err != nil {
 		return nil, fmt.Errorf("register %q query handler: %w", GetBillQuery, err)
+	}
+
+	// The update handler is registered here for the same reason, and it matters
+	// more: an update that arrives before its handler exists is rejected by the
+	// server outright, and the caller is holding an open request.
+	if err := workflow.SetUpdateHandlerWithOptions(ctx, AddLineItemUpdate,
+		func(ctx workflow.Context, req AddLineItemRequest) (LineItem, error) {
+			return applyLineItem(ctx, state, seen, req)
+		},
+		workflow.UpdateHandlerOptions{
+			// The validator is what a signal never had: a place to refuse an add
+			// before it reaches history, with the reason going back to whoever
+			// sent it. A rejection here is not recorded at all, so a client
+			// hammering a closed bill cannot grow the history.
+			Validator: func(_ workflow.Context, req AddLineItemRequest) error {
+				return validateLineItem(state, seen, req)
+			},
+		},
+	); err != nil {
+		return nil, fmt.Errorf("register %q update handler: %w", AddLineItemUpdate, err)
 	}
 
 	// Project the open bill so a listing can see it. This is best-effort: a bill
@@ -141,7 +169,20 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 	sel.AddReceive(addCh, func(c workflow.ReceiveChannel, _ bool) {
 		var req AddLineItemRequest
 		c.Receive(ctx, &req)
-		applyLineItem(ctx, state, seen, req)
+
+		// Validate then apply, in the order the update path runs them, so the
+		// two transports cannot come to enforce different rules. A signal has
+		// nobody to answer, so a rejection can only be logged — which is the
+		// asymmetry the update path exists to remove.
+		if err := validateLineItem(state, seen, req); err != nil {
+			logger.Warn("rejected line item",
+				"bill_id", state.BillID, "item_id", req.ID, "error", err)
+			return
+		}
+		if _, err := applyLineItem(ctx, state, seen, req); err != nil {
+			logger.Error("could not accrue line item",
+				"bill_id", state.BillID, "item_id", req.ID, "error", err)
+		}
 	})
 	sel.AddReceive(closeCh, func(c workflow.ReceiveChannel, _ bool) {
 		var req CloseBillRequest
@@ -192,6 +233,13 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 	// discarded when the workflow completes.
 	drainSignals(ctx, state, addCh, closeCh)
 
+	// An update accepted just before the seal may still be running its handler.
+	// Completing underneath it would strand a caller who is holding an open
+	// request waiting for their line item, and Temporal would warn about the
+	// unfinished handler on the way out. The validator refuses anything new by
+	// now, so this waits only on what is already in flight.
+	_ = workflow.Await(ctx, func() bool { return workflow.AllHandlersFinished(ctx) })
+
 	state.Status = StatusClosed
 
 	// Seal the invoice into the projection *before* completing. This ordering is
@@ -215,55 +263,112 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 	return &Invoice{Bill: state.clone(), Charge: charge}, nil
 }
 
-// applyLineItem accrues one line item, or explains why it did not.
+// validateLineItem applies every rule that can refuse an add, and mutates
+// nothing.
 //
-// Every rule is re-checked here even though the API layer validates first: a
-// signal can be sent straight to Temporal with the CLI, bypassing the API
-// entirely, and the workflow is the thing that owns the invariants.
-func applyLineItem(ctx workflow.Context, state *BillState, seen map[string]struct{}, req AddLineItemRequest) {
-	logger := workflow.GetLogger(ctx)
-
+// It is separate from applyLineItem because an update validator is required not
+// to touch workflow state — no assignment, no activities, no side effects — and
+// because both transports call it, which is what stops a rule from being
+// enforced on one path and not the other.
+//
+// Every rule is re-checked here even though the API layer validates first: an
+// add can be sent straight to Temporal with the CLI, bypassing the API entirely,
+// and the workflow is the thing that owns the invariants.
+//
+// The errors are ApplicationErrors with a type rather than plain ones, because
+// on the update path they travel back to the caller and the service turns that
+// type into an HTTP status.
+func validateLineItem(state *BillState, seen map[string]int, req AddLineItemRequest) error {
 	switch {
 	case state.Status != StatusOpen:
-		logger.Warn("rejected line item: bill is no longer open",
-			"bill_id", state.BillID, "item_id", req.ID, "status", state.Status)
-		return
+		// Phrased as the whole sentence, bill id included, because the service
+		// passes it to the caller verbatim rather than composing its own.
+		return temporal.NewApplicationError(
+			fmt.Sprintf("bill %q is %s and can no longer accept line items",
+				state.BillID, state.Status),
+			ErrTypeClosedBill)
 	case req.ID == "":
-		logger.Warn("rejected line item: missing idempotency key", "bill_id", state.BillID)
-		return
+		return temporal.NewApplicationError(
+			"id is required", ErrTypeInvalidItem)
 	case req.Amount.Currency != state.Currency:
-		logger.Warn("rejected line item: currency mismatch",
-			"bill_id", state.BillID, "item_id", req.ID,
-			"bill_currency", state.Currency, "item_currency", req.Amount.Currency)
-		return
+		return temporal.NewApplicationError(
+			fmt.Sprintf("bill is denominated in %s; cannot add a %s line item",
+				state.Currency, req.Amount.Currency),
+			ErrTypeCurrencyMismatch)
 	}
 
-	if _, duplicate := seen[req.ID]; duplicate {
-		// At-least-once delivery, or a client retry. Either way this item is
-		// already on the bill and must not be counted twice.
-		logger.Info("ignored duplicate line item", "bill_id", state.BillID, "item_id", req.ID)
-		return
+	// A key already on the bill is this same add arriving twice, which is
+	// success rather than an error: the handler answers with the item already
+	// accrued. The key is taken at its word — it identifies the operation, so a
+	// caller that reuses one for a different fee has broken its own side of that
+	// contract, and the response carries what the bill actually holds either way.
+	if _, ok := seen[req.ID]; ok {
+		return nil
+	}
+
+	// Checked here so the caller is told, rather than discovering that the bill
+	// stopped totalling. Cheap, because Add does not mutate.
+	if _, err := state.Total.Add(req.Amount); err != nil {
+		return temporal.NewApplicationError(
+			fmt.Sprintf("cannot add to the running total: %v", err), ErrTypeInvalidItem)
+	}
+	return nil
+}
+
+// applyLineItem accrues one line item and returns what was accrued.
+//
+// It assumes validateLineItem has already passed. On the update path the SDK
+// runs validator and handler in one workflow task with no yield between them, so
+// nothing can change underneath it; on the signal path the two are called in
+// order a few lines apart.
+func applyLineItem(ctx workflow.Context, state *BillState, seen map[string]int, req AddLineItemRequest) (LineItem, error) {
+	logger := workflow.GetLogger(ctx)
+
+	// A repeat returns the item already on the bill rather than an error. That,
+	// not a refusal, is what idempotent means for the same add arriving twice —
+	// and returning the item is how a caller can tell a repeat from a fresh add.
+	if i, ok := seen[req.ID]; ok {
+		existing := state.LineItems[i]
+
+		// A repeat that disagrees about the amount is not a redelivery; it is a
+		// caller that reused a key for a different fee. The key is still taken
+		// at its word and the bill keeps what it accrued — but an invoice that
+		// is wrong because nobody diffed the response should not also be
+		// invisible to whoever is on call.
+		if existing.Amount != req.Amount {
+			logger.Warn("line item id reused with a different amount; keeping the accrued item",
+				"bill_id", state.BillID, "item_id", req.ID,
+				"accrued", existing.Amount.String(), "submitted", req.Amount.String())
+		} else {
+			logger.Info("ignored duplicate line item",
+				"bill_id", state.BillID, "item_id", req.ID)
+		}
+		return existing, nil
 	}
 
 	total, err := state.Total.Add(req.Amount)
 	if err != nil {
-		logger.Error("rejected line item: cannot add to running total",
-			"bill_id", state.BillID, "item_id", req.ID, "error", err)
-		return
+		// Unreachable: the validator ran this same addition. Reported rather
+		// than swallowed so that a future caller who skips validation fails
+		// loudly, instead of leaving the total behind the line items.
+		return LineItem{}, temporal.NewApplicationError(
+			fmt.Sprintf("cannot add to the running total: %v", err), ErrTypeInvalidItem)
 	}
 
-	seen[req.ID] = struct{}{}
-	state.LineItems = append(state.LineItems, LineItem{
+	item := LineItem{
 		ID:          req.ID,
 		Description: req.Description,
 		Amount:      req.Amount,
 		AddedAt:     workflow.Now(ctx),
-	})
+	}
+	seen[req.ID] = len(state.LineItems)
+	state.LineItems = append(state.LineItems, item)
 	state.Total = total
 
 	logger.Info("accrued line item",
 		"bill_id", state.BillID, "item_id", req.ID,
 		"amount", req.Amount.String(), "total", total.String())
+	return item, nil
 }
 
 // beginClosing moves an open bill into StatusClosing. It is a no-op on a bill

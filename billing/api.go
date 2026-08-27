@@ -156,56 +156,61 @@ func (s *Service) GetBill(ctx context.Context, id string) (*GetBillResponse, err
 
 // AddLineItem accrues a fee onto an open bill.
 //
-// The item is delivered to the bill's workflow as a Temporal signal, which the
-// server durably records before this call returns — hence 202 Accepted rather
-// than 201 Created. The item is guaranteed to be applied, but a GET issued in
-// the same instant may not show it yet.
+// The item is delivered as a Temporal Update, so the workflow itself accepts or
+// refuses it and this call returns once it has been applied. A closed bill and a
+// currency mismatch come back as the status they deserve, decided by the bill
+// rather than guessed at from a reading taken beforehand — and the response
+// carries the line item as the bill now holds it.
 //
-// Supply id to make retries safe. Signal delivery is at-least-once and the
-// workflow dedupes on that key, so a retried add cannot double-charge. Without
-// one the server generates a fresh id per call, which makes a retry a second
-// item.
+// Supply id to make retries safe. Delivery is at-least-once and the workflow
+// dedupes on that key, so a retried add cannot double-charge: a repeat is
+// answered with the item already accrued, which is how a caller tells one from a
+// fresh add. Without an id the server generates one per call, which makes a
+// retry a second item.
 //
 //encore:api public method=POST path=/bills/:id/items
 func (s *Service) AddLineItem(ctx context.Context, id string, params *AddLineItemParams) (*AddLineItemResponse, error) {
-	if _, _, _, err := ParseBillID(id); err != nil {
-		return nil, err
-	}
-
-	// Query first, for two reasons: it tells us the bill's currency, which the
-	// item has to match, and it turns "the bill is already closed" into a clean
-	// 409 instead of a signal that silently lands nowhere.
-	state, err := s.queryBill(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if state.Status != workflow.StatusOpen {
-		return nil, closedBillError(id, state.Status)
-	}
-
-	item, err := ParseLineItem(params, state.Currency, uuid.NewString())
+	// The bill's currency comes out of its own id, which is where CreateBill put
+	// it. That is what retires the query this endpoint used to make: the only
+	// bill fact it needed was already in the path parameter, and a query — unlike
+	// an update — cannot be answered at all unless a worker is polling.
+	_, currency, _, err := ParseBillID(id)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := s.client.SignalWorkflow(ctx, id, "", workflow.AddLineItemSignal, item); err != nil {
-		// The bill can close between the query above and this signal. Temporal
-		// reports a signal to a completed workflow as NotFound, and we have
-		// just seen this bill exist, so that means it closed underneath us.
-		var notFound *serviceerror.NotFound
-		if errors.As(err, &notFound) {
-			return nil, closedBillError(id, workflow.StatusClosed)
-		}
-		return nil, errs.WrapCode(err, errs.Unavailable, "could not add line item")
+	item, err := ParseLineItem(params, currency, uuid.NewString())
+	if err != nil {
+		return nil, err
 	}
 
-	rlog.Info("line item accepted",
-		"bill_id", id, "item_id", item.ID, "amount", item.Amount.String())
+	handle, err := s.client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
+		WorkflowID: id,
+		UpdateName: workflow.AddLineItemUpdate,
+		Args:       []any{item},
+
+		// Wait for the handler to finish rather than merely for the server to
+		// admit the update. Returning at Accepted would put us back where the
+		// signal was — durably recorded, outcome unknown — and the outcome is
+		// the entire reason for using an update here.
+		WaitForStage: client.WorkflowUpdateStageCompleted,
+	})
+	if err != nil {
+		return nil, s.addLineItemError(ctx, err, id)
+	}
+
+	var applied workflow.LineItem
+	if err := handle.Get(ctx, &applied); err != nil {
+		return nil, s.addLineItemError(ctx, err, id)
+	}
+
+	rlog.Info("line item accrued",
+		"bill_id", id, "item_id", applied.ID, "amount", applied.Amount.String())
 
 	return &AddLineItemResponse{
-		BillID:     id,
-		ItemID:     item.ID,
-		HTTPStatus: http.StatusAccepted,
+		BillID: id,
+		ItemID: applied.ID,
+		Item:   toLineItem(applied),
 	}, nil
 }
 
@@ -310,12 +315,52 @@ func (s *Service) invoice(ctx context.Context, billID string) (Invoice, error) {
 	return Invoice{Bill: toBill(result.Bill), Charge: toCharge(result.Charge)}, nil
 }
 
-// closedBillError is requirement 4: a closed bill has been charged, so it can no
-// longer accept line items. errs.Aborted maps to 409 Conflict.
-func closedBillError(billID string, status workflow.Status) error {
-	return errs.B().Code(errs.Aborted).
-		Meta("bill_id", billID, "status", string(status)).
-		Msgf("bill %q is %s and can no longer accept line items", billID, status).Err()
+// addLineItemError maps a refused add onto the status it deserves.
+//
+// The rules live in the workflow, which is the thing that owns them; this
+// translates the error type the validator chose. That split is the point: there
+// is one copy of "when may an item be added", not a copy here and a copy there
+// that can drift apart.
+//
+// Anything that is not a refusal is infrastructure, and falls through to the
+// shared Temporal mapping.
+func (s *Service) addLineItemError(ctx context.Context, err error, billID string) error {
+	var appErr *temporal.ApplicationError
+	if errors.As(err, &appErr) {
+		switch appErr.Type() {
+		case workflow.ErrTypeClosedBill:
+			// Requirement 4, decided by the bill itself: it was sealed and still
+			// collecting when the update arrived. The request is well-formed and
+			// the caller is permitted; it conflicts with the resource's state,
+			// which is what 409 is for. errs.Aborted maps to it.
+			return errs.B().Code(errs.Aborted).
+				Meta("bill_id", billID, "status", string(workflow.StatusClosing)).
+				Msg(appErr.Message()).Err()
+
+		case workflow.ErrTypeCurrencyMismatch, workflow.ErrTypeInvalidItem:
+			// Encore's errs has no 422, so these are 400 invalid_argument.
+			return errs.B().Code(errs.InvalidArgument).
+				Meta("bill_id", billID).Msg(appErr.Message()).Err()
+		}
+	}
+
+	// The other way a closed bill refuses an add, and the one the workflow never
+	// sees: once it has *completed* there is nothing left to run a validator, so
+	// Temporal reports the update the same way it reports an update to a bill
+	// that never existed — NotFound. Describe tells the two apart. This is the
+	// same dance CloseBill does, and it costs a round trip only on the error
+	// path.
+	var notFound *serviceerror.NotFound
+	if errors.As(err, &notFound) {
+		if _, describeErr := s.client.DescribeWorkflowExecution(ctx, billID, ""); describeErr == nil {
+			return errs.B().Code(errs.Aborted).
+				Meta("bill_id", billID, "status", string(workflow.StatusClosed)).
+				Msgf("bill %q is %s and can no longer accept line items",
+					billID, workflow.StatusClosed).Err()
+		}
+	}
+
+	return temporalError(err, billID)
 }
 
 // temporalError maps a Temporal client error onto an Encore error code.
@@ -359,15 +404,22 @@ func toAmount(m money.Money) Amount {
 	}
 }
 
+// toLineItem renders one accrued item. AddLineItem returns a single item and
+// toBill returns a bill's worth, and both go through here so the two spellings
+// of the same object cannot drift.
+func toLineItem(item workflow.LineItem) LineItem {
+	return LineItem{
+		ID:          item.ID,
+		Description: item.Description,
+		Amount:      toAmount(item.Amount),
+		AddedAt:     item.AddedAt,
+	}
+}
+
 func toBill(state workflow.BillState) Bill {
 	items := make([]LineItem, len(state.LineItems))
 	for i, item := range state.LineItems {
-		items[i] = LineItem{
-			ID:          item.ID,
-			Description: item.Description,
-			Amount:      toAmount(item.Amount),
-			AddedAt:     item.AddedAt,
-		}
+		items[i] = toLineItem(item)
 	}
 
 	return Bill{
