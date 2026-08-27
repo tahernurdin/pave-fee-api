@@ -59,7 +59,7 @@ Temporal Cloud. An invoice has to outlive that by years. Left alone, `GET /bills
 would start answering 404 and requirement 5 would quietly decay.
 
 So closed bills are written to Postgres. What keeps this from reintroducing the dual-write problem
-above is *who* writes it: **the API layer never touches the database — only workflow activities do.**
+above is *who* writes it: **the API layer never writes to the database — only workflow activities do.**
 A write from inside a workflow is retried durably until it commits, so there is no second writer to
 disagree with the first. The argument for having no database was really an argument against writing
 one from two places, and that still holds.
@@ -82,7 +82,7 @@ goes away.
   ───────────────▶│                                          │
                   │  api.go        endpoints, HTTP ⇄ Temporal│
                   │  validate.go   all the rules (pure)      │
-                  │  store.go      the projection's reads    │
+                  │  store.go      the database, migrations  │
                   │  health.go     is anything executing?    │
                   │  billing.go    client, graceful shutdown │
                   └───────┬──────────────────────────▲───────┘
@@ -111,6 +111,9 @@ goes away.
                   │  Postgres: bills                         │
                   │    sealed invoices — outlive retention   │
                   │    the listing's query engine            │
+                  │                                          │
+                  │  billstore/ holds every statement — both │
+                  │  services reach the table through it     │
                   └──────────────────────────────────────────┘
 ```
 
@@ -142,7 +145,8 @@ billing/              the request side
 ├── validate.go       every validation rule, as free functions; AddLineItemParams
 │                     also gets a Validate(), so Encore rejects a malformed item
 │                     before the handler queries Temporal
-├── store.go          the bills projection: its database, and the listing query.
+├── store.go          the projection's database and migrations, the page-token
+│                     codec, and the mapping from stored rows to wire types.
 │                     Reads only — the writer is in the other service
 ├── migrations/       1_create_bills.up.sql
 ├── types.go          wire types
@@ -154,6 +158,11 @@ billingworker/        the execution side
 ├── store.go          PersistBill: the projection's only writer, reaching
 │                     billing's database by name
 └── config.go/.cue    the same Temporal address, resolved separately
+
+billstore/            every statement against the bills table, in one package
+                      because the table has a reader and a writer in different
+                      services. Returns workflow types and rows, never wire
+                      types, so the mapping cannot drift back in
 
 workflow/             the deterministic core — imports nothing from Encore
 ├── workflow.go       BillWorkflow: state machine, signals, query, timer
@@ -174,6 +183,13 @@ It sits at the top level rather than inside a service because both services need
 Encore treats a package inside a service directory as internal to that service. The same is true of
 `money` and `temporalconn`: a package with no endpoints in it is not a service, so shared code has
 nowhere else to live.
+
+`billstore` is top level for the same reason, and pays one price for it. Encore refuses to let a
+package outside a service declare or name an infrastructure resource —
+`E1814: Infrastructure resources can only be referenced within services` — so the database stays
+declared in `billing`, with the migrations, and each service hands its own handle to `billstore.New`.
+The schema lives with a service; the statements live with each other. It is the one part of this
+layout that cannot be made tidy, and it is worth knowing before trying.
 
 ### Two services
 
@@ -209,6 +225,12 @@ One thing the split does not change: the projection still has exactly one writer
 to `billingworker` because that is where activities execute, and `billing` now only reads. The
 database is declared in `billing`, which owns the schema and the migrations; the worker reaches it
 with `sqldb.Named("billing")`.
+
+Both then go through [`billstore`](billstore/billstore.go), so the single `INSERT` and the two
+`SELECT`s cannot drift apart. Before it, the two halves of one table lived in two services, each
+carrying its own copy of the status vocabulary and its own private knowledge of the column list, and
+nothing checked that they still agreed. Because `billstore` cannot import `billing`, it also cannot
+return a wire type — the row-to-JSON mapping is forced to stay in the service, where it belongs.
 
 ## Quick start
 

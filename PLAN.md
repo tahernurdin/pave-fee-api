@@ -88,7 +88,7 @@ pave-fee-api/
 │   ├── health.go               # WorkerHealth — private, is anyone polling our queue?
 │   ├── validate.go             # free functions — the unit-testable half of api.go
 │   ├── validate_test.go
-│   ├── store.go                # the projection's database and its reads
+│   ├── store.go                # the projection's database, migrations, row→wire mapping
 │   ├── migrations/
 │   ├── types.go                # API request/response structs
 │   └── config.go + config.cue  # TemporalServer host per environment
@@ -96,6 +96,8 @@ pave-fee-api/
 │   ├── billingworker.go        # //encore:service — the worker and its registrations
 │   ├── store.go                # PersistBill — the projection's only writer
 │   └── config.go + config.cue
+├── billstore/                  # every statement against the bills table, shared
+│   └── billstore.go            # the table has a reader and a writer in two services
 ├── money/                      # exact money type (int64 minor units + currency)
 │   ├── money.go
 │   └── money_test.go

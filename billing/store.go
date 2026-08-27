@@ -3,13 +3,11 @@ package billing
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
-	"errors"
 	"strconv"
 	"strings"
 	"time"
 
-	"encore.app/workflow"
+	"encore.app/billstore"
 	"encore.dev/beta/errs"
 	"encore.dev/storage/sqldb"
 )
@@ -25,7 +23,10 @@ import (
 //
 // The database is declared here, with its migrations, because this is the
 // service that owns the schema; billingworker reaches it through
-// sqldb.Named("billing").
+// sqldb.Named("billing"). The queries themselves live in the billstore package,
+// which both services hand this database to — Encore does not allow a package
+// outside a service to name an infrastructure resource, so the declaration
+// cannot move there with them.
 //
 // It exists for one reason: a completed workflow's history is deleted when the
 // namespace's retention period lapses — a day on the dev server, at most 90
@@ -35,120 +36,78 @@ var billsDB = sqldb.NewDatabase("billing", sqldb.DatabaseConfig{
 	Migrations: "./migrations",
 })
 
-// Projected statuses, spelled with the workflow's own vocabulary so that the
-// service writing this column and the service filtering on it cannot drift
-// apart. The transient StatusClosing is deliberately not projected: a bill
-// whose charge is still running reads as open, and the row moves to closed only
-// when the invoice is final.
-const (
-	statusOpen   = string(workflow.StatusOpen)
-	statusClosed = string(workflow.StatusClosed)
-)
+// store is this service's read access to the projection. billingworker builds
+// its own over the same table for the one write path.
+var store = billstore.New(billsDB)
 
-// storedInvoice returns the sealed invoice for a closed bill.
+// listCursor is the API's name for a keyset position in the listing. It is the
+// store's cursor type, not a copy: the page token this service hands out encodes
+// exactly the position the next query resumes from.
+type listCursor = billstore.Cursor
+
+// storedInvoice returns the sealed invoice for a closed bill, in wire form.
 //
-// This is the path that makes a closed bill readable for as long as the
-// business needs it rather than for as long as Temporal keeps the history.
-// found is false for a bill that is open or that this projection has never
-// seen, which is the caller's cue to ask Temporal instead.
-func storedInvoice(ctx context.Context, billID string) (inv Invoice, found bool, err error) {
-	var encoded []byte
-	scanErr := billsDB.QueryRow(ctx, `
-		SELECT invoice FROM bills
-		WHERE id = $1 AND status = $2 AND invoice IS NOT NULL
-	`, billID, statusClosed).Scan(&encoded)
-
-	switch {
-	case errors.Is(scanErr, sqldb.ErrNoRows):
-		return Invoice{}, false, nil
-	case scanErr != nil:
-		return Invoice{}, false, errs.WrapCode(scanErr, errs.Internal, "could not read the stored invoice")
+// found is false for a bill that is open or that the projection has never seen,
+// which is the caller's cue to ask Temporal instead. The store deals in workflow
+// types and plain errors; turning those into the API's invoice and into an HTTP
+// status is this layer's job.
+func storedInvoice(ctx context.Context, billID string) (Invoice, bool, error) {
+	stored, found, err := store.Invoice(ctx, billID)
+	if err != nil {
+		return Invoice{}, false, errs.WrapCode(err, errs.Internal, "could not read the stored invoice")
 	}
-
-	var stored workflow.Invoice
-	if err := json.Unmarshal(encoded, &stored); err != nil {
-		return Invoice{}, false, errs.WrapCode(err, errs.Internal, "could not decode the stored invoice")
+	if !found {
+		return Invoice{}, false, nil
 	}
 	return Invoice{Bill: toBill(stored.Bill), Charge: toCharge(stored.Charge)}, true, nil
 }
 
-// listBills reads one page of the projection, newest first.
-//
-// Every filter runs in SQL, so a page is exactly a page: the endpoint no longer
-// walks several Temporal pages hoping to fill one, and page_size is a promise
-// rather than an approximation.
+// listBills reads one page of the projection, newest first, and returns the
+// cursor for the next page — zero when this was the last one.
 func listBills(ctx context.Context, q ListQuery, after listCursor) ([]BillSummary, listCursor, error) {
-	// One row beyond the page, to learn whether there is a next page without
-	// handing out a cursor that leads to an empty one.
-	rows, err := billsDB.Query(ctx, `
-		SELECT id, customer_id, currency, period, status, opened_at, closed_at, total_minor_units
-		FROM bills
-		WHERE ($1 = '' OR status = $1)
-		  AND ($2 = '' OR customer_id = $2)
-		  AND ($3 = '' OR period >= $3)
-		  AND ($4 = '' OR period <= $4)
-		  AND ($5 = '' OR (opened_at, id) < ($6::timestamptz, $5::text))
-		ORDER BY opened_at DESC, id DESC
-		LIMIT $7
-	`,
-		string(q.Status), q.CustomerID, q.Months.From, q.Months.To,
-		after.ID, after.OpenedAt, q.PageSize+1,
-	)
+	rows, next, err := store.List(ctx, billstore.Query{
+		Status:     string(q.Status),
+		CustomerID: q.CustomerID,
+		FromMonth:  q.Months.From,
+		ToMonth:    q.Months.To,
+		Limit:      q.PageSize,
+	}, after)
 	if err != nil {
 		return nil, listCursor{}, errs.WrapCode(err, errs.Internal, "could not list bills")
 	}
-	defer rows.Close()
 
-	bills := make([]BillSummary, 0, q.PageSize)
-	for rows.Next() {
-		var (
-			b        BillSummary
-			openedAt time.Time
-			total    int64
-		)
-		if err := rows.Scan(&b.ID, &b.CustomerID, &b.Currency, &b.Period,
-			&b.Status, &openedAt, &b.ClosedAt, &total); err != nil {
-			return nil, listCursor{}, errs.WrapCode(err, errs.Internal, "could not read a bill")
-		}
-		b.StartedAt = openedAt
-
-		// Only a closed bill's total is a fact. An open bill's items live in its
-		// workflow, and the projection does not learn the running total until
-		// the bill seals; reporting the zero this row still holds would be worse
-		// than reporting nothing.
-		if b.Status == statusClosed {
-			b.Total = &Amount{
-				MinorUnits: total,
-				Display:    moneyDisplay(total, b.Currency),
-				Currency:   b.Currency,
-			}
-		}
-		bills = append(bills, b)
+	bills := make([]BillSummary, 0, len(rows))
+	for _, r := range rows {
+		bills = append(bills, toBillSummary(r))
 	}
-	if err := rows.Err(); err != nil {
-		return nil, listCursor{}, errs.WrapCode(err, errs.Internal, "could not list bills")
-	}
-
-	if len(bills) <= q.PageSize {
-		return bills, listCursor{}, nil
-	}
-	bills = bills[:q.PageSize]
-	last := bills[len(bills)-1]
-	return bills, listCursor{OpenedAt: last.StartedAt, ID: last.ID}, nil
+	return bills, next, nil
 }
 
-// listCursor is a keyset position in the listing: the sort key of the last row
-// already returned. Keyset rather than an offset, so a bill opened mid-listing
-// cannot shift the page boundary and make a row appear twice or not at all.
-//
-// Its zero value means the start of the listing.
-type listCursor struct {
-	OpenedAt time.Time
-	ID       string
-}
+// toBillSummary renders a projection row as the list view of a bill.
+func toBillSummary(r billstore.Row) BillSummary {
+	b := BillSummary{
+		ID:         r.ID,
+		CustomerID: r.CustomerID,
+		Currency:   r.Currency,
+		Period:     r.Period,
+		Status:     r.Status,
+		StartedAt:  r.OpenedAt,
+		ClosedAt:   r.ClosedAt,
+	}
 
-// IsZero reports whether the cursor is the start of the listing.
-func (c listCursor) IsZero() bool { return c.ID == "" }
+	// Only a closed bill's total is a fact. An open bill's items live in its
+	// workflow, and the projection does not learn the running total until the
+	// bill seals; reporting the zero the row still holds would be worse than
+	// reporting nothing.
+	if r.Status == billstore.StatusClosed {
+		b.Total = &Amount{
+			MinorUnits: r.TotalMinorUnits,
+			Display:    moneyDisplay(r.TotalMinorUnits, r.Currency),
+			Currency:   r.Currency,
+		}
+	}
+	return b
+}
 
 // cursorSeparator splits the two halves of an encoded cursor. A bill id cannot
 // contain it, because customerIDPattern excludes it.
