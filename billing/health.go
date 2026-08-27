@@ -13,11 +13,18 @@ import (
 // WorkerHealthResponse reports what the queue this service publishes to looks
 // like from the Temporal server's side.
 type WorkerHealthResponse struct {
-	// TaskQueue and Namespace are the ones this service starts bills on, echoed
-	// back so the answer says which queue it checked. A mismatch against
-	// billingworker.Health's reply is the diagnosis.
+	// TaskQueue is the queue this service starts bills on, echoed back so the
+	// answer says which queue it checked. It cannot disagree with
+	// billingworker.Health's copy — both derive it from workflow.TaskQueue — so
+	// it names the check rather than diagnosing anything.
 	TaskQueue string `json:"task_queue"`
+	// Namespace and HostPort are the two that can disagree, because they are
+	// this service's config.cue and billingworker keeps its own. Either one
+	// drifting produces the same symptom, an empty poller list, so both are
+	// reported: comparing them against billingworker.Health's reply is what
+	// separates a drifted config from a worker that is simply down.
 	Namespace string `json:"namespace"`
+	HostPort  string `json:"host_port"`
 	// Pollers counts the workers polling that queue for workflow tasks.
 	Pollers int `json:"pollers"`
 }
@@ -26,12 +33,14 @@ type WorkerHealthResponse struct {
 // starts.
 //
 // This is the check the split made necessary. While the worker ran in this
-// process, the API and the worker could not disagree about which queue they
-// were using — it was one variable. They are now two services with two configs,
-// and if those drift, or if billingworker simply fails to come up, nothing
-// visible breaks: CreateBill still returns 201, the workflow is still created,
-// and every bill sits at its first task forever. That is a silent failure, and
-// this endpoint is what makes it loud.
+// process, the API and the worker reached Temporal through one client, so they
+// could not disagree about where they were reaching it. They are now two
+// services with two config.cue files, and if the namespace or the address in
+// those drift — the queue name cannot, being derived by workflow.TaskQueue —
+// or if billingworker simply fails to come up, nothing visible breaks:
+// CreateBill still returns 201, the workflow is still created, and every bill
+// sits at its first task forever. That is a silent failure, and this endpoint
+// is what makes it loud.
 //
 // It asks Temporal rather than asking billingworker, which is the distinction
 // that gives it its value. Calling the worker would only establish that the
@@ -63,6 +72,7 @@ func (s *Service) WorkerHealth(ctx context.Context) (*WorkerHealthResponse, erro
 	return &WorkerHealthResponse{
 		TaskQueue: taskQueue,
 		Namespace: cfg.TemporalNamespace(),
+		HostPort:  cfg.TemporalHostPort(),
 		Pollers:   pollers,
 	}, nil
 }

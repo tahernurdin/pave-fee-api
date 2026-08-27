@@ -35,7 +35,7 @@ billing/              the request side
 
 billingworker/        the execution side
 ├── billingworker.go  //encore:service — the worker, its registrations, and
-│                     Health, which names the queue it polls
+│                     Health, which names where it polls
 ├── store.go          PersistBill: the projection's only writer, reaching
 │                     billing's database by name
 └── config.go/.cue    the same Temporal address, resolved separately
@@ -85,17 +85,24 @@ and can combine services into one process — frequently the right call at small
 wrong one here. Splitting the code and leaving allocation combined buys nothing.
 
 The split costs one thing, worth naming precisely. While the worker ran in the API process, the two
-could not disagree about which queue they used: it was one variable. They are now two services with
-two `config.cue` files, and Encore config is per-service, so nothing checks that they match. If they
-drift — or if `billingworker` simply fails to start — nothing *looks* broken. `POST /bills` still
-answers 201, the workflow is still created, and every bill sits at its first task indefinitely.
+reached Temporal through one client, so they could not disagree about where they were reaching it.
+They are now two services with two `config.cue` files, and Encore config is per-service, so nothing
+checks that the namespace and address in them match. (The queue name is exempt — it is derived rather
+than configured; see [Design decisions](#design-decisions) on the task queue.) If those drift — or if
+`billingworker` simply fails to start — nothing *looks* broken. `POST /bills` still answers 201, the
+workflow is still created, and every bill sits at its first task indefinitely.
 
 `GET /billing/worker-health` makes that loud. It asks Temporal how many workers are polling the queue
 *this service publishes to* and fails with 503 when the answer is zero. Asking the server rather than
-asking the worker is the point: a worker can be perfectly healthy on the wrong queue, and a liveness
-check aimed at it would say so. `GET /billingworker/health` answers the other half — the queue and
-namespace the worker actually polls — so the two replies side by side are the diagnosis rather than
-just the alarm. Both are private endpoints: operational signals, not part of the fees API.
+asking the worker is the point: a worker can be perfectly healthy against the wrong namespace or
+cluster, and a liveness check aimed at it would say so. `GET /billingworker/health` answers the other
+half — the namespace and address the worker actually reached — so the two replies side by side
+separate a drifted config from a worker that is simply down, which is the diagnosis rather than just
+the alarm. Both are private endpoints: operational signals, not part of the fees API.
+
+The bodies otherwise look alike, and that is not the comparison: `task_queue` is identical by
+construction in both, and a namespace or address mismatch has already shown up as the 503. What
+distinguishes the two endpoints is what a *failure* of each one means, not what a success prints.
 
 One thing the split does not change: the projection still has exactly one writer. `PersistBill` moved
 to `billingworker` because that is where activities execute, and `billing` now only reads. The

@@ -11,12 +11,13 @@
 // restarted without dropping requests. Splitting it also means workflow
 // progress no longer stops when the API is redeployed.
 //
-// The split costs one thing: the two services now have to agree on a task queue
-// and a namespace, and if they disagree — or if this service simply fails to
-// come up — the API keeps opening bills onto a queue nobody polls, answering
+// The split costs one thing: the two services now have to agree on a Temporal
+// namespace and address — the task queue is derived by workflow.TaskQueue, so
+// that one cannot drift — and if they disagree, or if this service simply fails
+// to come up, the API keeps opening bills onto a queue nobody polls, answering
 // 201 the entire time. billing.WorkerHealth is what detects that, from the side
-// that publishes; Health below reports what this side polls, which is the other
-// half of the same diagnosis.
+// that publishes; Health below reports where this side polls, which is the
+// other half of the same diagnosis.
 package billingworker
 
 import (
@@ -90,19 +91,29 @@ func (s *Service) Shutdown(force context.Context) {
 	}
 }
 
-// HealthResponse names what this worker is polling.
+// HealthResponse names where this worker is polling.
 type HealthResponse struct {
+	// TaskQueue is shared with billing's by construction — both derive it from
+	// workflow.TaskQueue — so it is here to name the queue, not to be compared.
 	TaskQueue string `json:"task_queue"`
+	// Namespace and HostPort come from this service's own config.cue, which is a
+	// copy of billing's rather than a reference to it, so these are the two that
+	// can drift. They are the half of that comparison that lives on this side.
 	Namespace string `json:"namespace"`
+	HostPort  string `json:"host_port"`
 }
 
-// Health reports that this worker is up and says what it is polling.
+// Health reports that this worker is up and says where it is polling.
 //
 // Answering at all is the substance of it: Encore builds the service struct
 // before it can serve a request, so a response means the Temporal dial and
-// worker.Start both succeeded. The two fields are here because they are the
-// half of a configuration mismatch that lives on this side — billing.WorkerHealth
-// holds the other half, and it is the one that can see the two disagree.
+// worker.Start both succeeded. It says nothing about polling still being live
+// afterwards — a worker that started and then lost the frontend keeps answering
+// 200 here, and only billing.WorkerHealth's poller count sees that.
+//
+// The namespace and address are reported because they are the half of a
+// configuration mismatch that lives on this side — billing.WorkerHealth holds
+// the other half, and it is the one that can see the two disagree.
 //
 // Private: an operational signal and a readiness probe, not part of the fees
 // API.
@@ -112,5 +123,6 @@ func (s *Service) Health(ctx context.Context) (*HealthResponse, error) {
 	return &HealthResponse{
 		TaskQueue: taskQueue,
 		Namespace: cfg.TemporalNamespace(),
+		HostPort:  cfg.TemporalHostPort(),
 	}, nil
 }

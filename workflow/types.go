@@ -82,11 +82,12 @@ const PeriodLayout = "2006-01"
 // cannot poll each other's tasks. Locally this also keeps a worker started by
 // `encore test` from stealing work from `encore run`.
 //
-// It is derived here, from a package both sides import, because it is the one
-// string the API and the worker must agree on and the only one whose
-// disagreement is silent: the API would keep opening bills onto a queue nobody
-// polls, answering 201 the whole time. See billingworker.Health, which is what
-// turns that silence into a failing check.
+// It is derived here, from a package both sides import, rather than configured
+// per-service like the namespace and the address, because its disagreement
+// would be the silent one: the API would keep opening bills onto a queue nobody
+// polls, answering 201 the whole time. Deriving it removes that failure instead
+// of detecting it. The two settings that are still configured twice keep the
+// exposure, which is what billing.WorkerHealth is for.
 func TaskQueue(envName string) string { return envName + "-billing" }
 
 // PersistBillActivity is the registered name of the activity that maintains the

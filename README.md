@@ -146,9 +146,10 @@ runtime. Keeping the rule at a package boundary makes it checkable by inspection
 workflow tests need neither a Temporal server nor an Encore runtime.
 
 Two services because they are two workloads: one serves requests, the other executes bills. The split
-costs one thing — the two now have to agree on a task queue and namespace, and nothing at compile
-time checks that they do. `GET /billing/worker-health` is what makes a disagreement loud instead of
-silent. See [DESIGN.md § Two services](DESIGN.md#two-services).
+costs one thing — the two now have to agree on a Temporal namespace and address, and nothing at
+compile time checks that they do. (The task queue is derived by `workflow.TaskQueue`, so it cannot
+drift.) `GET /billing/worker-health` is what makes a disagreement loud instead of silent. See
+[DESIGN.md § Two services](DESIGN.md#two-services).
 
 ## Quick start
 
@@ -202,7 +203,12 @@ encore test ./...   # all tests
 | `GET` | `/bills` | List bills | 200 |
 
 Two private endpoints sit alongside these — `GET /billing/worker-health` and
-`GET /billingworker/health`. They are operational signals rather than part of the fees API.
+`GET /billingworker/health`. They are operational signals rather than part of the fees API. Their
+success bodies look nearly alike; the difference is in what a failure means. `/billingworker/health`
+makes no Temporal call, so answering at all is the signal: the worker dialled and started.
+`/billing/worker-health` asks Temporal who is polling the queue *the API publishes to*, and 503s when
+that is nobody. A worker that is up but reaching the wrong namespace or cluster passes the first and
+fails the second, which is the case neither endpoint catches alone.
 
 Errors use Encore's [`errs`](https://encore.dev/docs/go/primitives/api-errors) package:
 
