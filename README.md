@@ -309,7 +309,7 @@ The period is not a parameter: a bill covers the UTC calendar month it is create
 lets the month be part of the bill id and what makes two of a customer's bills unable to overlap.
 
 Shortening a bill so the period-end timer can be watched firing is a property of the **environment**,
-not of the request — `MaxPeriodSeconds` in [`billing/config.cue`](billing/config.cue), 60 seconds
+not of the request — `MaxPeriodSeconds` in [`billing/config.cue`](billing/config.cue), 300 seconds
 locally and 0 (uncapped) everywhere else. That keeps this contract identical in every environment:
 there is no field that works in one and is refused in another. Closing a bill early in production is
 what `POST /bills/:id/close` is for.
@@ -441,16 +441,16 @@ make a row appear twice or not at all.
 items live in its workflow and the projection does not learn the running total until the bill seals,
 so rather than report a stale zero the listing reports nothing; `GET /bills/:id` has the live figure.
 
-**Watch a bill close itself.** Locally `MaxPeriodSeconds` is 60, so any bill closes a minute after it
-is opened. Open one and add nothing further:
+**Watch a bill close itself.** Locally `MaxPeriodSeconds` is 300, so any bill closes five minutes
+after it is opened. Open one and add nothing further:
 
 ```bash
 curl -X POST $API/bills -H 'Content-Type: application/json' \
   -d '{"customer_id":"cust_demo","currency":"GEL"}'
 ```
 
-A minute later the bill reports `"status":"closed"` with `"close_reason":"period_end"`, with no further
-request from anyone. That is the durable timer. Lower `MaxPeriodSeconds` for a shorter wait, or set it
+Five minutes later the bill reports `"status":"closed"` with `"close_reason":"period_end"`, with no
+further request from anyone. That is the durable timer. Lower `MaxPeriodSeconds` for a shorter wait, or set it
 to 0 to exercise a full calendar month locally.
 
 ## What is the correct type to store money?
