@@ -470,6 +470,38 @@ account, subscription or cost centre, so a customer with two products cannot hol
 Nothing inspects the value, so renaming `customer_id` to an opaque `billing_account_id` would lift
 that limitation without touching the design.
 
+**Nothing in this service starts month N+1, and that is deliberate.** The durable timer closes a bill;
+it does not open the next one. Creation is entirely caller-driven, so a fee that arrives on the 1st
+before anyone has opened the new bill gets a 404 rather than landing somewhere.
+
+That is a faithful reading of the brief rather than a gap in it. *"For each of our customers, each
+month **we** will start a bill"* puts the actor outside this service, and requirement 2 asks to add a
+line item to an *existing open* bill. But it is worth being explicit about, because "who opens the
+next one" is the obvious question and there are three ways to answer it, each with a cost this design
+declines to pay:
+
+- **A Temporal Schedule per customer**, firing on the 1st. It needs a registry of customers, and this
+  service has never been told who its customers are — only which bills to open. Adding one would make
+  a fees API the owner of customer lifecycle, which belongs to whatever system already knows when a
+  customer starts and stops being billable.
+- **Continue-as-new, chaining each month into the next.** This one does not work here, for a
+  structural reason rather than a preference: continue-as-new starts a new *run* of the **same
+  workflow id** — `ContinueAsNewError` carries the workflow type, input, task queue and timeouts, and
+  has no id field at all. The id encodes the month, so a chained bill would go on naming August
+  forever. Making it work means taking the month out of the id, and the month in the id is precisely
+  what makes non-overlap and one-bill-per-period free rather than checked.
+- **Lazy creation on the first fee**, letting `POST /bills/:id/items` open a bill that does not exist
+  yet. It is the smallest change and it means a fee can never arrive too early. It also hands the
+  period back to the client, which is the mistake ["the period is derived, never
+  supplied"](#design-decisions) exists to prevent: a fee posted to `bill::cust_42::USD::2019-01` would
+  open a bill for January 2019. Guarding it — create only when the id names the current month — closes
+  that hole, at the cost of the item endpoint doing two jobs and requirement 2's "existing open bill"
+  no longer being true.
+
+Caller-driven creation keeps one writer of bill identity and leaves billing cadence to whoever owns
+customers. If fees genuinely did arrive before bills in production, the guarded third option is the
+one to add.
+
 **The period-end timer is an addition, not a requirement.** The challenge closes bills by *signal* —
 *"before finally signalling that the end of the month has been reached"* — so the service never
 strictly needs to know when a period ends. The durable timer is added under the challenge's invitation
@@ -703,6 +735,11 @@ Encore and run under plain `go test` too.
 - **The projection is never reconciled.** Nothing sweeps for bills whose closing write is missing
   because a worker was down for longer than the workflow survived. A production deployment would run a
   periodic reconciliation over Temporal's visibility index against this table.
+- **A fee that arrives before its bill exists is refused, not queued.** Nothing here opens month N+1 —
+  the timer closes bills, it does not create them — so a fee posted on the 1st before the new bill has
+  been opened gets a 404 and the caller must create the bill first. That follows the brief, where the
+  caller starts each month's bill, and [Design decisions](#design-decisions) covers the three ways to
+  automate it and why each is declined.
 - **No authentication.** The endpoints are `public`. A real deployment would add an
   [auth handler](https://encore.dev/docs/go/develop/auth) and scope bills to the caller.
 
