@@ -54,6 +54,10 @@ const (
 	ErrTypeClosedBill = "ClosedBill"
 	// ErrTypeCurrencyMismatch means the item's currency was not the bill's.
 	ErrTypeCurrencyMismatch = "CurrencyMismatch"
+	// ErrTypeDuplicateItem means the bill already has a line item under this
+	// idempotency key. The item is not accrued twice and the caller is told,
+	// rather than handed a success carrying figures it did not send.
+	ErrTypeDuplicateItem = "DuplicateLineItem"
 	// ErrTypeInvalidItem covers the request being unusable on its own terms: no
 	// idempotency key, or an amount that cannot be added to the running total.
 	ErrTypeInvalidItem = "InvalidLineItem"
@@ -176,10 +180,9 @@ func (in BillInput) validate() error {
 //
 // ID is a required idempotency key. Delivery is at-least-once on either
 // transport, so the same add can arrive twice; the workflow dedupes on this
-// field alone. A key identifies an operation, so a repeat is answered with the
-// item already accrued rather than counted again — and a client that reuses a
-// key for a different fee is taken at its word, since the alternative is this
-// workflow second-guessing a contract the caller owns.
+// field alone and never accrues the same key twice. Over the update the repeat
+// is refused so the caller learns of it; over the signal, where there is nobody
+// to answer, it is logged and dropped.
 //
 // The API generates an ID when the client does not supply one, which keeps the
 // workflow free of non-deterministic ID generation.

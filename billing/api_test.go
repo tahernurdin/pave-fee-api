@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -386,6 +387,29 @@ func TestAddLineItemDoesNotQueryTheBill(t *testing.T) {
 	}
 	if resp.ItemID != accrued.ID {
 		t.Errorf("ItemID = %q, want %q", resp.ItemID, accrued.ID)
+	}
+}
+
+// An id already on the bill is 409 already_exists — the same code, and the same
+// rule, as a second create for a bill that already exists. The message carries
+// the accrued amount, because Encore's error metadata does not reach the client
+// and a caller that retried after a timeout needs to know what it is looking at.
+func TestAddLineItemRefusesAnIDAlreadyOnTheBill(t *testing.T) {
+	t.Parallel()
+
+	svc := serviceWith(t, &fakeTemporal{
+		updateWorkflow: updatesWith(updateResult{
+			err: temporal.NewApplicationError(
+				`line item "item-1" is already on bill "`+testBillID+`" for 19.99 USD`,
+				workflow.ErrTypeDuplicateItem),
+		}),
+	})
+
+	_, err := svc.AddLineItem(context.Background(), testBillID, validItem())
+
+	requireCode(t, err, errs.AlreadyExists)
+	if msg := err.Error(); !strings.Contains(msg, "19.99 USD") {
+		t.Errorf("error = %q, want the accrued amount named", msg)
 	}
 }
 

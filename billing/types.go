@@ -120,10 +120,9 @@ type AddLineItemResponse struct {
 	ItemID string `json:"item_id"`
 
 	// Item is the line item as the bill now holds it, which is not merely the
-	// request echoed back: AddedAt is the workflow's clock, and a repeat of an
-	// earlier add returns the item accrued the first time rather than this
-	// request's figures. Comparing the two is how a caller tells a duplicate
-	// key from a fresh item.
+	// request echoed back: AddedAt is the workflow's clock, so it is a figure
+	// the API could not have invented. A repeat of an earlier add does not
+	// reach here at all — it is refused with 409.
 	Item LineItem `json:"item"`
 }
 

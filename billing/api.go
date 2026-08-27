@@ -162,11 +162,12 @@ func (s *Service) GetBill(ctx context.Context, id string) (*GetBillResponse, err
 // rather than guessed at from a reading taken beforehand — and the response
 // carries the line item as the bill now holds it.
 //
-// Supply id to make retries safe. Delivery is at-least-once and the workflow
-// dedupes on that key, so a retried add cannot double-charge: a repeat is
-// answered with the item already accrued, which is how a caller tells one from a
-// fresh add. Without an id the server generates one per call, which makes a
-// retry a second item.
+// Supply id to make retries safe. The workflow dedupes on that key, so a
+// retried add cannot double-charge — the repeat is refused with 409, naming the
+// amount already on the bill, the same way a second create for an existing bill
+// is refused. A client retrying after a timeout should read that as "already
+// applied" rather than as a failure. Without an id the server generates one per
+// call, which makes a retry a second item.
 //
 //encore:api public method=POST path=/bills/:id/items
 func (s *Service) AddLineItem(ctx context.Context, id string, params *AddLineItemParams) (*AddLineItemResponse, error) {
@@ -336,6 +337,13 @@ func (s *Service) addLineItemError(ctx context.Context, err error, billID string
 			return errs.B().Code(errs.Aborted).
 				Meta("bill_id", billID, "status", string(workflow.StatusClosing)).
 				Msg(appErr.Message()).Err()
+
+		case workflow.ErrTypeDuplicateItem:
+			// The same answer CreateBill gives for a bill that already exists.
+			// One rule across the API: if the thing is already there, you are
+			// told so rather than handed a success you have to inspect.
+			return errs.B().Code(errs.AlreadyExists).
+				Meta("bill_id", billID).Msg(appErr.Message()).Err()
 
 		case workflow.ErrTypeCurrencyMismatch, workflow.ErrTypeInvalidItem:
 			// Encore's errs has no 422, so these are 400 invalid_argument.

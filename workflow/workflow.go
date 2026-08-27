@@ -297,13 +297,23 @@ func validateLineItem(state *BillState, seen map[string]int, req AddLineItemRequ
 			ErrTypeCurrencyMismatch)
 	}
 
-	// A key already on the bill is this same add arriving twice, which is
-	// success rather than an error: the handler answers with the item already
-	// accrued. The key is taken at its word — it identifies the operation, so a
-	// caller that reuses one for a different fee has broken its own side of that
-	// contract, and the response carries what the bill actually holds either way.
-	if _, ok := seen[req.ID]; ok {
-		return nil
+	// A key already on the bill is refused, the same way a second create for an
+	// existing bill is refused rather than quietly returning the first one.
+	//
+	// The alternative — answering a repeat with the item already accrued — was
+	// what this did while adds were signals, because a signal has no way to say
+	// no and 200 was the only honest code available. An update can refuse, so
+	// the caller is now told plainly instead of being handed a success carrying
+	// an amount it did not send.
+	//
+	// The message names the accrued amount, because that is what a caller needs
+	// to know and Encore's error metadata does not reach it.
+	if i, ok := seen[req.ID]; ok {
+		existing := state.LineItems[i]
+		return temporal.NewApplicationError(
+			fmt.Sprintf("line item %q is already on bill %q for %s",
+				req.ID, state.BillID, existing.Amount.String()),
+			ErrTypeDuplicateItem)
 	}
 
 	// Checked here so the caller is told, rather than discovering that the bill
@@ -324,26 +334,14 @@ func validateLineItem(state *BillState, seen map[string]int, req AddLineItemRequ
 func applyLineItem(ctx workflow.Context, state *BillState, seen map[string]int, req AddLineItemRequest) (LineItem, error) {
 	logger := workflow.GetLogger(ctx)
 
-	// A repeat returns the item already on the bill rather than an error. That,
-	// not a refusal, is what idempotent means for the same add arriving twice —
-	// and returning the item is how a caller can tell a repeat from a fresh add.
-	if i, ok := seen[req.ID]; ok {
-		existing := state.LineItems[i]
-
-		// A repeat that disagrees about the amount is not a redelivery; it is a
-		// caller that reused a key for a different fee. The key is still taken
-		// at its word and the bill keeps what it accrued — but an invoice that
-		// is wrong because nobody diffed the response should not also be
-		// invisible to whoever is on call.
-		if existing.Amount != req.Amount {
-			logger.Warn("line item id reused with a different amount; keeping the accrued item",
-				"bill_id", state.BillID, "item_id", req.ID,
-				"accrued", existing.Amount.String(), "submitted", req.Amount.String())
-		} else {
-			logger.Info("ignored duplicate line item",
-				"bill_id", state.BillID, "item_id", req.ID)
-		}
-		return existing, nil
+	// Unreachable: validateLineItem refuses a key that is already on the bill,
+	// and both entry points run it first. Reported rather than absorbed so that
+	// a caller which skips validation is told, instead of quietly accruing the
+	// same fee twice — which is the one mistake here that costs a customer money.
+	if _, ok := seen[req.ID]; ok {
+		return LineItem{}, temporal.NewApplicationError(
+			fmt.Sprintf("line item %q is already on bill %q", req.ID, state.BillID),
+			ErrTypeDuplicateItem)
 	}
 
 	total, err := state.Total.Add(req.Amount)

@@ -322,9 +322,8 @@ what `POST /bills/:id/close` is for.
 ```
 
 `id` is an idempotency key. Delivery is at-least-once and the workflow dedupes on this key, so a
-retried add cannot double-charge: a repeat is answered with the item already accrued, which is how a
-caller tells one from a fresh add. Omit it and the server generates one per call — which makes a
-retry a second item.
+retried add cannot double-charge: the repeat is refused with `409`, naming the amount already on the
+bill. Omit it and the server generates one per call — which makes a retry a second item.
 
 Negative `amount_minor_units` are allowed and represent a credit or adjustment.
 
@@ -503,12 +502,19 @@ That matters for more than latency: a query is dispatched to a worker and cannot
 one is polling, so reading before writing would have made the *write* path depend on worker
 liveness. An update does not.
 
-**A repeated add returns the item already accrued.** The workflow dedupes on the item id alone — a
-key identifies an operation, and a caller reusing one for a different fee has broken its own side of
-that contract rather than found a bug in the bill. The response is what makes this safe to expose
-synchronously: a repeat comes back with what the bill actually holds, so a caller comparing it
-against what it sent can tell a duplicate key from a fresh item. The workflow also logs a warning
-when a reused key arrives with a different amount, so the case is greppable rather than invisible.
+**A repeated item id is `409 already_exists`, the same as a repeated bill.** The workflow dedupes on
+the item id alone, and a key already on the bill is refused rather than quietly returning the item
+accrued the first time — which is exactly what [`POST /bills`](#api) does for a bill that already
+exists. One rule across the API: if the thing is already there, you are told, not handed a success
+you have to inspect. The message names the amount already on the bill, since a caller retrying after
+a timeout needs to know what it is looking at and Encore's error metadata does not reach the client.
+
+That means **a client retrying after a timeout gets 409, and should read it as "already applied"**
+rather than as failure. `POST /bills` has always imposed that, which is the point of matching it.
+
+This is the one place where moving to Update changed behaviour rather than just plumbing. While an
+add was a signal there was nobody to answer, so a repeat could only be a 200 and a log line; the
+choice was between two ways of saying nothing. An update can refuse, so it does.
 
 **`POST /bills/:id/close` is idempotent.** Closing an already-closed bill is the same request arriving
 twice, not an error. It returns the invoice produced the first time.
@@ -841,9 +847,9 @@ Encore and run under plain `go test` too.
   negative amounts as credits, and decimal rendering at `MaxInt64`/`MinInt64`.
 - **`workflow`** — the state machine under Temporal's in-memory test environment. No server,
   no Encore, and a mock clock, so a month-long durable timer fires instantly. Covers: accrue and
-  close with the right total and items; dedupe on a repeated item id, over both the signal and the
-  update, with the update answering a repeat with the item already accrued; the update refusing a
-  closed bill, a currency mismatch and a missing id, each with the error type the API maps to a
+  close with the right total and items; dedupe on a repeated item id over both transports — dropped
+  with a log on the signal, refused with the accrued amount named on the update; the update refusing
+  a closed bill, a currency mismatch and a missing id, each with the error type the API maps to a
   status; currency mismatch dropped on the signal path; the timer closing the bill with
   `period_end`; the live query
   mid-flight; zero total skipping the charge; and a failed charge still producing a closed bill.

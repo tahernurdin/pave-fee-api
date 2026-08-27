@@ -302,14 +302,13 @@ func TestBillWorkflow_UpdateAccruesAndReturnsTheItem(t *testing.T) {
 	require.Equal(t, usd(1999), inv.Bill.Total)
 }
 
-// The same add arriving twice is answered with the item accrued the first time,
-// not refused and not counted again.
+// A key already on the bill is refused, the way a second create for an existing
+// bill is refused — and the refusal names the amount already accrued, because
+// that is the one thing the caller cannot see from the error alone.
 //
-// This is what makes deduping on the id alone safe to expose over a synchronous
-// API: the caller is told what the bill actually holds, so a repeat is
-// distinguishable from a fresh add without the workflow having to police the
-// caller's use of its own idempotency keys.
-func TestBillWorkflow_UpdateAnswersARepeatWithTheAccruedItem(t *testing.T) {
+// It holds whether or not the repeat agrees about the amount: the key is what
+// identifies the item, so both are the same mistake and both are told about.
+func TestBillWorkflow_UpdateRefusesAKeyAlreadyOnTheBill(t *testing.T) {
 	env := newTestEnv(t)
 
 	var charged ChargeRequest
@@ -318,9 +317,6 @@ func TestBillWorkflow_UpdateAnswersARepeatWithTheAccruedItem(t *testing.T) {
 	item := AddLineItemRequest{ID: "item-1", Description: "API calls", Amount: usd(1999)}
 	first := addAt(env, 1*time.Hour, "update-1", item)
 	repeat := addAt(env, 2*time.Hour, "update-2", item)
-
-	// Same key, different amount: still the same operation as far as the key is
-	// concerned, so the bill keeps what it accrued and says so.
 	reused := addAt(env, 3*time.Hour, "update-3",
 		AddLineItemRequest{ID: "item-1", Description: "API calls", Amount: usd(5000)})
 	signalAt(env, 4*time.Hour, CloseBillSignal, CloseBillRequest{})
@@ -328,12 +324,17 @@ func TestBillWorkflow_UpdateAnswersARepeatWithTheAccruedItem(t *testing.T) {
 	env.ExecuteWorkflow(BillWorkflow, testInput(money.USD))
 	inv := completedInvoice(t, env)
 
-	require.NoError(t, repeat.err)
-	require.NoError(t, reused.err)
-	require.Equal(t, first.item, repeat.item, "a repeat must return the accrued item")
-	require.Equal(t, first.item, reused.item, "a reused key must return the accrued item")
-	require.Equal(t, usd(1999), reused.item.Amount, "the bill keeps the amount it accrued")
+	require.True(t, first.accepted, "the first add must be accepted")
+	require.Equal(t, usd(1999), first.item.Amount)
 
+	for name, out := range map[string]*addOutcome{"repeat": repeat, "reused key": reused} {
+		require.False(t, out.accepted, "%s must not be accepted", name)
+		require.Equal(t, ErrTypeDuplicateItem, out.errType(), "%s", name)
+		require.Contains(t, out.err.Error(), "19.99 USD",
+			"%s: the refusal must name the amount already on the bill", name)
+	}
+
+	// The refusals changed nothing: one item, and the amount from the first add.
 	require.Len(t, inv.Bill.LineItems, 1)
 	require.Equal(t, usd(1999), inv.Bill.Total)
 }
