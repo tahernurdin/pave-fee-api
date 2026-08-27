@@ -109,8 +109,14 @@ func (s *Service) GetBill(ctx context.Context, id string) (*GetBillResponse, err
 	// The projection first. A closed bill's invoice is stored there by the
 	// workflow before it completes, so this answers without replaying history
 	// and keeps answering after Temporal's retention window has taken the
-	// history away. An open bill is not in the projection in any useful detail,
-	// so it falls through to the live query below.
+	// history away.
+	//
+	// An open bill has a row too, written when it opened, but that row carries
+	// only identity, period and status — its items and running total are still
+	// accruing inside the workflow and reach the projection when the bill seals.
+	// storedInvoice matches only a closed row with an invoice, so an open bill
+	// finds nothing here and falls through to the live query below, which is the
+	// only place its current figures exist.
 	if invoice, found, err := storedInvoice(ctx, id); err != nil {
 		return nil, err
 	} else if found {

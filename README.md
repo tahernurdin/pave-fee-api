@@ -558,8 +558,14 @@ are listed under limitations.
 **`GET /bills/:id` reads the projection first.** A closed bill is served from Postgres with no
 Temporal call at all — verified in a trace: one `SELECT`, 8.4 ms, no `DescribeWorkflowExecution`. That
 is what makes a closed bill readable for as long as the business needs rather than for as long as
-Temporal keeps the history. An open bill is not in the projection in any useful detail, so it falls
-through to the live query handler.
+Temporal keeps the history.
+
+An open bill *does* have a row — one is written the moment it opens — but that row holds only
+identity, period and status. Its line items and running total are still accruing inside the workflow
+and only reach the projection when the bill seals, which is why the lookup matches a closed row with
+an invoice rather than any row at all: an open bill finds nothing, and falls through to the live query
+handler, where its current figures actually are. It is also why a listing omits `total` for an open
+bill instead of reporting the zero the row still carries.
 
 **The task queue is environment-scoped** (`local-billing`, `staging-billing`, …). Environments sharing
 a Temporal cluster must not poll each other's tasks, and locally it stops a worker started by
