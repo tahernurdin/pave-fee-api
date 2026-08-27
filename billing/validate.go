@@ -1,7 +1,6 @@
 package billing
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -40,15 +39,11 @@ var currencyHint = strings.Join([]string{string(money.USD), string(money.GEL)}, 
 // escaping in a URL path or a Temporal visibility query.
 var customerIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
-// Pagination bounds for the list endpoint.
-//
-// maxListFetches caps how many Temporal pages one request will walk while
-// filtering client-side. Without it, a customer filter that matches nothing in
-// a large archive would scan the whole thing.
+// Pagination bounds for the list endpoint. Every filter runs in SQL, so a page
+// is exactly this size until the last one.
 const (
 	defaultPageSize = 50
 	maxPageSize     = 200
-	maxListFetches  = 10
 )
 
 // Bounds on client-supplied strings. Workflow history is finite and a bill is
@@ -329,22 +324,13 @@ func ParseStatusFilter(s string) (StatusFilter, error) {
 // MonthRange is an inclusive span of calendar months, written the way a bill's
 // period is written: YYYY-MM. Either end may be absent, meaning unbounded.
 //
-// It carries both the months and the instants they cover because the listing
-// uses both: the instants bound Temporal's StartTime at the server, and the
-// months compare against the period a bill carries in its id, which is what the
-// range actually means.
+// It holds the months themselves rather than the instants they cover, because
+// the listing compares them against the period a bill carries in its own id.
+// That is an exact comparison — no window, and no slack for the gap between
+// this service's clock and Temporal's.
 type MonthRange struct {
 	// From and To are the inclusive bounds, empty for unbounded.
 	From, To string
-	// Start and End are the half-open [Start, End) window those bounds cover.
-	// A zero time is an unbounded end.
-	Start, End time.Time
-}
-
-// Contains reports whether a bill's period falls inside the range. YYYY-MM
-// orders correctly as a string, so this needs no parsing.
-func (r MonthRange) Contains(period string) bool {
-	return (r.From == "" || period >= r.From) && (r.To == "" || period <= r.To)
 }
 
 // ParseMonthRange validates the list endpoint's from and to parameters.
@@ -356,38 +342,34 @@ func ParseMonthRange(from, to string) (MonthRange, error) {
 	r := MonthRange{From: strings.TrimSpace(from), To: strings.TrimSpace(to)}
 
 	if r.From != "" {
-		start, err := parseMonth("from", r.From)
-		if err != nil {
+		if err := validateMonth("from", r.From); err != nil {
 			return MonthRange{}, err
 		}
-		r.Start = start
 	}
 	if r.To != "" {
-		end, err := parseMonth("to", r.To)
-		if err != nil {
+		if err := validateMonth("to", r.To); err != nil {
 			return MonthRange{}, err
 		}
-		// To is inclusive of the whole month, so the window ends where the
-		// month after it begins.
-		r.End = monthEnd(end)
 	}
 
-	if !r.Start.IsZero() && !r.End.IsZero() && !r.Start.Before(r.End) {
+	// Zero-padded YYYY-MM orders correctly as a string, so the bounds compare
+	// without being parsed.
+	if r.From != "" && r.To != "" && r.From > r.To {
 		return MonthRange{}, errs.B().Code(errs.InvalidArgument).
 			Msgf("from %q is after to %q", r.From, r.To).Err()
 	}
 	return r, nil
 }
 
-// parseMonth parses one YYYY-MM bound. The error names the parameter, because
-// "from or to, one of them, is malformed" is not a useful thing to be told.
-func parseMonth(param, value string) (time.Time, error) {
-	month, err := time.Parse(periodLayout, value)
-	if err != nil {
-		return time.Time{}, errs.B().Code(errs.InvalidArgument).
+// validateMonth checks one YYYY-MM bound. The error names the parameter,
+// because "from or to, one of them, is malformed" is not a useful thing to be
+// told.
+func validateMonth(param, value string) error {
+	if _, err := time.Parse(periodLayout, value); err != nil {
+		return errs.B().Code(errs.InvalidArgument).
 			Msgf("%s must be %s; got %q", param, periodHint, value).Err()
 	}
-	return month, nil
+	return nil
 }
 
 // ListQuery is a validated bill listing: what ParseListParams makes of the raw
@@ -436,45 +418,4 @@ func ParseListParams(params *ListBillsParams) (ListQuery, error) {
 		Months:     months,
 		PageSize:   pageSize,
 	}, nil
-}
-
-// listStartTimeSlack widens the StartTime window a month range is translated
-// into. A bill's period is stamped from the API's clock when the bill is
-// created and its StartTime from the Temporal server's, so the two can land on
-// opposite sides of a month boundary by a request hop or a little clock skew.
-// The slack keeps the server-side filter a superset of the range; ListBills
-// trims it to the exact months by period.
-const listStartTimeSlack = time.Hour
-
-// visibilityQuery builds the Temporal visibility filter for a bill listing.
-//
-// customerID is only included when the CustomerId search attribute is
-// registered; otherwise the caller filters client-side, which is why it is
-// passed separately from the rest of the filter rather than baked in here.
-func visibilityQuery(status StatusFilter, customerID string, months MonthRange) string {
-	clauses := []string{fmt.Sprintf("WorkflowType = %q", workflow.WorkflowType)}
-
-	switch status {
-	case StatusFilterOpen:
-		clauses = append(clauses, "ExecutionStatus = 'Running'")
-	case StatusFilterClosed:
-		clauses = append(clauses, "ExecutionStatus = 'Completed'")
-	}
-
-	if customerID != "" {
-		clauses = append(clauses, fmt.Sprintf("%s = %q", CustomerIDSearchAttribute, customerID))
-	}
-
-	// StartTime is a built-in attribute, so unlike the customer filter a period
-	// range needs no registration and can never degrade to a client-side scan.
-	if !months.Start.IsZero() {
-		clauses = append(clauses, fmt.Sprintf("StartTime >= %q",
-			months.Start.Add(-listStartTimeSlack).Format(time.RFC3339)))
-	}
-	if !months.End.IsZero() {
-		clauses = append(clauses, fmt.Sprintf("StartTime < %q",
-			months.End.Add(listStartTimeSlack).Format(time.RFC3339)))
-	}
-
-	return strings.Join(clauses, " AND ")
 }

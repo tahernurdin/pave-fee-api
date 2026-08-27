@@ -20,9 +20,31 @@ const (
 	GetBillQuery = "get-bill"
 )
 
-// WorkflowType is the registered name of BillWorkflow. The list endpoint
-// filters on it via the visibility API.
+// WorkflowType is the registered name of BillWorkflow.
 const WorkflowType = "BillWorkflow"
+
+// PersistBillActivity is the registered name of the activity that maintains the
+// SQL projection of a bill.
+//
+// It is referenced by name rather than by function value because the
+// implementation writes to an Encore database and therefore lives in the
+// service package. Naming it here keeps the dependency pointing one way: the
+// service imports this package, this package imports nothing.
+const PersistBillActivity = "PersistBill"
+
+// PersistBillRequest is the PersistBillActivity argument: the bill as the
+// workflow currently sees it, plus the charge outcome once there is one.
+//
+// The whole bill is sent every time rather than a delta, which is what makes
+// the activity a plain idempotent upsert — the right shape for something
+// Temporal may run more than once.
+type PersistBillRequest struct {
+	Bill BillState `json:"bill"`
+	// Charge is set only on the final write, when the bill is sealed. Its
+	// presence is what tells the projection to record the bill as closed and to
+	// store the invoice.
+	Charge *ChargeResult `json:"charge,omitempty"`
+}
 
 // Status is the lifecycle state of a bill.
 type Status string
@@ -125,7 +147,11 @@ type BillState struct {
 	Status      Status         `json:"status"`
 	PeriodStart time.Time      `json:"period_start"`
 	PeriodEnd   time.Time      `json:"period_end"`
-	LineItems   []LineItem     `json:"line_items"`
+	// OpenedAt is the workflow's clock when the bill was created, which is not
+	// PeriodStart: the period starts on the 1st, the bill is opened whenever the
+	// request arrived. Listings are ordered by it.
+	OpenedAt  time.Time  `json:"opened_at"`
+	LineItems []LineItem `json:"line_items"`
 	// Total is maintained incrementally as items are accrued, so both the live
 	// query and the final invoice report the same figure.
 	Total       money.Money `json:"total"`

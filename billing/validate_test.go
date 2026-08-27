@@ -1,6 +1,7 @@
 package billing
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 	"time"
@@ -362,8 +363,8 @@ func TestParseListParams(t *testing.T) {
 	if q.Status != StatusFilterAll || q.CustomerID != "" {
 		t.Errorf("got status=%q customer=%q, want both empty", q.Status, q.CustomerID)
 	}
-	if !q.Months.Contains("1999-12") || !q.Months.Contains("2099-01") {
-		t.Error("an unfiltered listing should contain every period")
+	if q.Months.From != "" || q.Months.To != "" {
+		t.Errorf("months = %q..%q, want both unbounded", q.Months.From, q.Months.To)
 	}
 	if q.PageSize != defaultPageSize {
 		t.Errorf("page_size = %d, want the default %d", q.PageSize, defaultPageSize)
@@ -396,51 +397,38 @@ func TestParseListParams(t *testing.T) {
 func TestParseMonthRange(t *testing.T) {
 	t.Parallel()
 
-	r := monthRange(t, "2026-02", "2026-04")
-
-	if want := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC); !r.Start.Equal(want) {
-		t.Errorf("Start = %s, want %s", r.Start, want)
-	}
-	// April is inclusive, so the window ends where May begins.
-	if want := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC); !r.End.Equal(want) {
-		t.Errorf("End = %s, want %s", r.End, want)
-	}
-
-	contains := map[string]bool{
-		"2026-01": false,
-		"2026-02": true,
-		"2026-03": true,
-		"2026-04": true,
-		"2026-05": false,
-	}
-	for period, want := range contains {
-		if got := r.Contains(period); got != want {
-			t.Errorf("Contains(%q) = %v, want %v", period, got, want)
-		}
-	}
-
-	// One month: from and to the same, and December must not be read as the
-	// start of a range that runs into the next year.
-	if one := monthRange(t, "2026-12", "2026-12"); !one.Contains("2026-12") ||
-		one.Contains("2026-11") || one.Contains("2027-01") {
-		t.Error("from == to should hold exactly that month")
+	r := monthRange(t, " 2026-02 ", "2026-04")
+	if r.From != "2026-02" || r.To != "2026-04" {
+		t.Errorf("range = %q..%q, want 2026-02..2026-04 trimmed", r.From, r.To)
 	}
 
 	// Either bound stands alone, and the missing one stays unbounded.
-	from := monthRange(t, "2026-03", "")
-	if !from.End.IsZero() {
-		t.Errorf("End = %s, want the zero time for an open upper bound", from.End)
+	if from := monthRange(t, "2026-03", ""); from.From != "2026-03" || from.To != "" {
+		t.Errorf("range = %q..%q, want an open upper bound", from.From, from.To)
 	}
-	if from.Contains("2026-02") || !from.Contains("2026-03") || !from.Contains("2999-01") {
-		t.Error("from alone should be unbounded above")
+	if to := monthRange(t, "", "2026-03"); to.From != "" || to.To != "2026-03" {
+		t.Errorf("range = %q..%q, want an open lower bound", to.From, to.To)
 	}
 
-	to := monthRange(t, "", "2026-03")
-	if !to.Start.IsZero() {
-		t.Errorf("Start = %s, want the zero time for an open lower bound", to.Start)
+	// A single month is a range whose ends are equal, and it must not be read
+	// as running on into the next year.
+	if one := monthRange(t, "2026-12", "2026-12"); one.From != one.To {
+		t.Errorf("range = %q..%q, want one month", one.From, one.To)
 	}
-	if !to.Contains("1999-01") || !to.Contains("2026-03") || to.Contains("2026-04") {
-		t.Error("to alone should be unbounded below")
+
+	// Zero-padded YYYY-MM compares correctly as a string, which is what lets
+	// the bounds be validated and filtered without being parsed.
+	rejected := map[string][2]string{
+		"a from with no month":      {"2026", ""},
+		"a to with month 13":        {"", "2026-13"},
+		"a range running backwards": {"2026-06", "2026-01"},
+		"a from that is not a date": {"August", ""},
+	}
+	for name, bounds := range rejected {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseMonthRange(bounds[0], bounds[1])
+			requireCode(t, err, errs.InvalidArgument)
+		})
 	}
 }
 
@@ -454,82 +442,45 @@ func monthRange(t *testing.T, from, to string) MonthRange {
 	return r
 }
 
-func TestVisibilityQuery(t *testing.T) {
-	t.Parallel()
-
-	tests := map[string]struct {
-		status     StatusFilter
-		customerID string
-		months     MonthRange
-		want       string
-	}{
-		"all bills": {
-			status: StatusFilterAll,
-			want:   `WorkflowType = "BillWorkflow"`,
-		},
-		"open bills": {
-			status: StatusFilterOpen,
-			want:   `WorkflowType = "BillWorkflow" AND ExecutionStatus = 'Running'`,
-		},
-		"closed bills": {
-			status: StatusFilterClosed,
-			want:   `WorkflowType = "BillWorkflow" AND ExecutionStatus = 'Completed'`,
-		},
-		"one customer's open bills": {
-			status:     StatusFilterOpen,
-			customerID: "cust_42",
-			want:       `WorkflowType = "BillWorkflow" AND ExecutionStatus = 'Running' AND CustomerId = "cust_42"`,
-		},
-		// The StartTime bounds are the month window widened by
-		// listStartTimeSlack at each end; ListBills trims the result back to
-		// the exact months.
-		"one month": {
-			months: monthRange(t, "2026-08", "2026-08"),
-			want: `WorkflowType = "BillWorkflow"` +
-				` AND StartTime >= "2026-07-31T23:00:00Z" AND StartTime < "2026-09-01T01:00:00Z"`,
-		},
-		"a closed half-year for one customer": {
-			status:     StatusFilterClosed,
-			customerID: "cust_42",
-			months:     monthRange(t, "2026-01", "2026-06"),
-			want: `WorkflowType = "BillWorkflow" AND ExecutionStatus = 'Completed' AND CustomerId = "cust_42"` +
-				` AND StartTime >= "2025-12-31T23:00:00Z" AND StartTime < "2026-07-01T01:00:00Z"`,
-		},
-		"everything since a month": {
-			months: monthRange(t, "2026-03", ""),
-			want:   `WorkflowType = "BillWorkflow" AND StartTime >= "2026-02-28T23:00:00Z"`,
-		},
-	}
-
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			if got := visibilityQuery(tt.status, tt.customerID, tt.months); got != tt.want {
-				t.Errorf("visibilityQuery = %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestPageTokenRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	if got := encodePageToken(nil); got != "" {
-		t.Errorf("encodePageToken(nil) = %q, want empty", got)
+	if got := encodePageToken(listCursor{}); got != "" {
+		t.Errorf("encodePageToken(zero) = %q, want empty", got)
 	}
 
-	token := []byte{0x00, 0x01, 0xfe, 0xff}
-	decoded, err := decodePageToken(encodePageToken(token))
+	want := listCursor{
+		OpenedAt: time.Date(2026, 8, 26, 2, 26, 36, 390267000, time.UTC),
+		ID:       "bill::cust_42::USD::2026-08",
+	}
+	got, err := decodePageToken(encodePageToken(want))
 	if err != nil {
 		t.Fatalf("decodePageToken: %v", err)
 	}
-	if string(decoded) != string(token) {
-		t.Errorf("round trip = %v, want %v", decoded, token)
+	if !got.OpenedAt.Equal(want.OpenedAt) || got.ID != want.ID {
+		t.Errorf("round trip = %+v, want %+v", got, want)
 	}
 
-	if _, err := decodePageToken("not!base64"); err == nil {
-		t.Error("malformed page_token should be rejected")
-	} else {
-		requireCode(t, err, errs.InvalidArgument)
+	// An absent token is the start of the listing, not an error, so a client
+	// can pass an empty next_page_token straight back.
+	if c, err := decodePageToken(""); err != nil || !c.IsZero() {
+		t.Errorf("decodePageToken(\"\") = %+v, %v; want the zero cursor", c, err)
+	}
+
+	malformed := map[string]string{
+		"not base64":      "not!base64",
+		"no separator":    base64.URLEncoding.EncodeToString([]byte("1234567890")),
+		"empty id":        base64.URLEncoding.EncodeToString([]byte("1234567890|")),
+		"unparsable time": base64.URLEncoding.EncodeToString([]byte("recently|bill::c::USD::2026-08")),
+	}
+	for name, token := range malformed {
+		t.Run(name, func(t *testing.T) {
+			if _, err := decodePageToken(token); err == nil {
+				t.Error("should be rejected")
+			} else {
+				requireCode(t, err, errs.InvalidArgument)
+			}
+		})
 	}
 }
 

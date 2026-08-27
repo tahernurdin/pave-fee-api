@@ -33,6 +33,50 @@ var chargeActivityOptions = workflow.ActivityOptions{
 	},
 }
 
+// Projection writes have two retry policies, because the two writes have very
+// different stakes.
+var (
+	// openProjectionOptions govern the write that announces an open bill. Losing
+	// it costs a bill its place in listings until it closes, so it is retried
+	// for a while and then given up on rather than holding up the bill.
+	openProjectionOptions = workflow.ActivityOptions{
+		StartToCloseTimeout: 10 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    time.Second,
+			BackoffCoefficient: 2,
+			MaximumInterval:    30 * time.Second,
+			MaximumAttempts:    5,
+		},
+	}
+
+	// invoiceProjectionOptions govern the write that seals the invoice. This one
+	// is the durability guarantee that outlives Temporal's retention, so it does
+	// not have a maximum attempt count: giving up would complete the workflow
+	// and start the clock on the only remaining copy.
+	invoiceProjectionOptions = workflow.ActivityOptions{
+		StartToCloseTimeout: 30 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    time.Second,
+			BackoffCoefficient: 2,
+			MaximumInterval:    time.Minute,
+			MaximumAttempts:    0, // unlimited
+		},
+	}
+)
+
+// persist upserts the bill into the SQL projection. charge is nil while the
+// bill is open and set once it is sealed, which is what tells the projection
+// which of the two writes this is.
+//
+// The activity is referenced by name because it lives in the service package,
+// where the database is: this package stays free of Encore imports and of
+// anything else that would make it non-replayable.
+func persist(ctx workflow.Context, opts workflow.ActivityOptions, state *BillState, charge *ChargeResult) error {
+	actx := workflow.WithActivityOptions(ctx, opts)
+	req := PersistBillRequest{Bill: state.clone(), Charge: charge}
+	return workflow.ExecuteActivity(actx, PersistBillActivity, req).Get(actx, nil)
+}
+
 // BillWorkflow is one customer's bill for one billing period.
 //
 // The workflow *is* the bill: its state is the line items accrued so far, and
@@ -61,6 +105,7 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 		Status:      StatusOpen,
 		PeriodStart: in.PeriodStart,
 		PeriodEnd:   in.PeriodEnd,
+		OpenedAt:    workflow.Now(ctx),
 		LineItems:   []LineItem{},
 		Total:       money.Zero(in.Currency),
 	}
@@ -69,10 +114,22 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 	// is at-least-once, so the same add can arrive more than once.
 	seen := make(map[string]struct{})
 
+	// The query handler is registered before anything that can block, so the
+	// bill answers GetBillQuery from the instant it exists. Registering it after
+	// the projection write below would leave a window — as long as that write's
+	// retries — where a perfectly ordinary read fails with "unknown queryType".
 	if err := workflow.SetQueryHandler(ctx, GetBillQuery, func() (BillState, error) {
 		return state.clone(), nil
 	}); err != nil {
 		return nil, fmt.Errorf("register %q query handler: %w", GetBillQuery, err)
+	}
+
+	// Project the open bill so a listing can see it. This is best-effort: a bill
+	// whose row is missing still bills correctly, and the write at close upserts
+	// the same row, so the projection repairs itself.
+	if err := persist(ctx, openProjectionOptions, state, nil); err != nil {
+		logger.Warn("could not project the open bill; it will appear in listings once it closes",
+			"bill_id", state.BillID, "error", err)
 	}
 
 	addCh := workflow.GetSignalChannel(ctx, AddLineItemSignal)
@@ -136,6 +193,17 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 	drainSignals(ctx, state, addCh, closeCh)
 
 	state.Status = StatusClosed
+
+	// Seal the invoice into the projection *before* completing. This ordering is
+	// the whole point: once the workflow completes its history is on a retention
+	// clock, so the durable copy has to exist first. The activity retries
+	// indefinitely, which means a database outage leaves the bill closing rather
+	// than completing — visibly stuck, rather than quietly unrecoverable.
+	if err := persist(ctx, invoiceProjectionOptions, state, &charge); err != nil {
+		logger.Error("could not persist the sealed invoice",
+			"bill_id", state.BillID, "error", err)
+		return nil, fmt.Errorf("persist invoice for %s: %w", state.BillID, err)
+	}
 
 	logger.Info("bill closed",
 		"bill_id", state.BillID,

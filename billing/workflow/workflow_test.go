@@ -36,8 +36,38 @@ func newTestEnv(t *testing.T) *testsuite.TestWorkflowEnvironment {
 	env := suite.NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(BillWorkflow)
 	env.RegisterActivity(ChargeBill)
+
+	// The projection activity is implemented in the service package, which this
+	// one deliberately cannot import. Registering a stub under the same name is
+	// what lets the workflow be tested with no database and no Encore runtime —
+	// the same reason it is called by name in the first place.
+	env.RegisterActivityWithOptions(
+		func(context.Context, PersistBillRequest) error { return nil },
+		activity.RegisterOptions{Name: PersistBillActivity},
+	)
+
 	env.SetStartTime(testPeriodStart)
 	return env
+}
+
+// persistWith replaces the projection stub with fn. It must be called before
+// any activity is mocked: the test environment refuses a registration that
+// follows an OnActivity call.
+func persistWith(env *testsuite.TestWorkflowEnvironment, fn func(PersistBillRequest) error) {
+	env.RegisterActivityWithOptions(
+		func(_ context.Context, req PersistBillRequest) error { return fn(req) },
+		activity.RegisterOptions{Name: PersistBillActivity},
+	)
+}
+
+// persisted records the projection writes the workflow makes, in order.
+func persisted(env *testsuite.TestWorkflowEnvironment) *[]PersistBillRequest {
+	var writes []PersistBillRequest
+	persistWith(env, func(req PersistBillRequest) error {
+		writes = append(writes, req)
+		return nil
+	})
+	return &writes
 }
 
 func testInput(currency money.Currency) BillInput {
@@ -379,7 +409,12 @@ func TestBillWorkflow_RejectsItemsArrivingDuringTheCharge(t *testing.T) {
 	var charged ChargeRequest
 	expectCharge(env, &charged)
 
-	env.SetOnActivityStartedListener(func(*activity.Info, context.Context, converter.EncodedValues) {
+	// Only when the *charge* starts. The projection write is an activity too,
+	// and the first one runs while the bill is still legitimately open.
+	env.SetOnActivityStartedListener(func(info *activity.Info, _ context.Context, _ converter.EncodedValues) {
+		if info.ActivityType.Name != "ChargeBill" {
+			return
+		}
 		env.SignalWorkflow(AddLineItemSignal, AddLineItemRequest{
 			ID: "item-mid-charge", Description: "far too late", Amount: usd(9999),
 		})
@@ -395,4 +430,110 @@ func TestBillWorkflow_RejectsItemsArrivingDuringTheCharge(t *testing.T) {
 	require.Len(t, inv.Bill.LineItems, 1, "an item arriving mid-charge must not land on the bill")
 	require.Equal(t, usd(1999), inv.Bill.Total)
 	require.Equal(t, usd(1999), charged.Total, "the charge must be for the sealed total")
+}
+
+// The projection is what outlives Temporal's retention window, so the workflow
+// must write the sealed invoice before it completes — not after, and not only
+// when the bill opens.
+func TestBillWorkflow_ProjectsTheBillWhenOpenedAndWhenSealed(t *testing.T) {
+	env := newTestEnv(t)
+	writes := persisted(env)
+
+	var charged ChargeRequest
+	expectCharge(env, &charged)
+
+	signalAt(env, 1*time.Hour, AddLineItemSignal,
+		AddLineItemRequest{ID: "item-1", Description: "API calls", Amount: usd(1999)})
+	signalAt(env, 2*time.Hour, CloseBillSignal, CloseBillRequest{Reason: CloseReasonManual})
+
+	env.ExecuteWorkflow(BillWorkflow, testInput(money.USD))
+	inv := completedInvoice(t, env)
+
+	require.Len(t, *writes, 2, "one write when the bill opens, one when it is sealed")
+
+	opened := (*writes)[0]
+	require.Nil(t, opened.Charge, "the opening write has no charge outcome yet")
+	require.Equal(t, StatusOpen, opened.Bill.Status)
+	require.Equal(t, testBillID, opened.Bill.BillID)
+	require.Empty(t, opened.Bill.LineItems)
+
+	sealed := (*writes)[1]
+	require.NotNil(t, sealed.Charge, "the final write carries the charge outcome")
+	require.Equal(t, ChargeSucceeded, sealed.Charge.Status)
+	require.Equal(t, StatusClosed, sealed.Bill.Status)
+	require.Equal(t, usd(1999), sealed.Bill.Total)
+	require.Len(t, sealed.Bill.LineItems, 1)
+	require.Equal(t, inv.Bill.Total, sealed.Bill.Total,
+		"the projected invoice and the returned invoice must be the same bill")
+}
+
+// OpenedAt is the bill's creation time, which is not its period start: the
+// period begins on the 1st, the bill is opened whenever the request arrived.
+// Listings are ordered by it, so it has to come from the workflow's clock.
+func TestBillWorkflow_RecordsWhenTheBillWasOpened(t *testing.T) {
+	env := newTestEnv(t)
+
+	signalAt(env, 1*time.Hour, CloseBillSignal, CloseBillRequest{})
+
+	env.ExecuteWorkflow(BillWorkflow, testInput(money.USD))
+	inv := completedInvoice(t, env)
+
+	require.Equal(t, testPeriodStart, inv.Bill.OpenedAt.UTC())
+}
+
+// A projection write that never succeeds must not let the workflow complete:
+// completing starts the retention clock on the only other copy of the invoice.
+func TestBillWorkflow_DoesNotCompleteWhenTheInvoiceCannotBePersisted(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Registered before the charge is mocked: the test environment refuses an
+	// activity registration that follows one.
+	persistWith(env, func(req PersistBillRequest) error {
+		if req.Charge == nil {
+			return nil // the opening write is allowed through
+		}
+		return errors.New("database is down")
+	})
+
+	var charged ChargeRequest
+	expectCharge(env, &charged)
+
+	signalAt(env, 1*time.Hour, AddLineItemSignal,
+		AddLineItemRequest{ID: "item-1", Description: "API calls", Amount: usd(1999)})
+	signalAt(env, 2*time.Hour, CloseBillSignal, CloseBillRequest{Reason: CloseReasonManual})
+
+	env.ExecuteWorkflow(BillWorkflow, testInput(money.USD))
+
+	require.True(t, env.IsWorkflowCompleted())
+	require.Error(t, env.GetWorkflowError(),
+		"the workflow must fail rather than complete without a durable invoice")
+}
+
+// Losing the opening write costs a bill its place in listings until it closes.
+// That is not worth failing a bill over, and the sealing write repairs it.
+func TestBillWorkflow_SurvivesAFailedOpeningProjection(t *testing.T) {
+	env := newTestEnv(t)
+
+	var sealed *PersistBillRequest
+	persistWith(env, func(req PersistBillRequest) error {
+		if req.Charge == nil {
+			return errors.New("database is down")
+		}
+		sealed = &req
+		return nil
+	})
+
+	var charged ChargeRequest
+	expectCharge(env, &charged)
+
+	signalAt(env, 1*time.Hour, AddLineItemSignal,
+		AddLineItemRequest{ID: "item-1", Description: "API calls", Amount: usd(1999)})
+	signalAt(env, 2*time.Hour, CloseBillSignal, CloseBillRequest{Reason: CloseReasonManual})
+
+	env.ExecuteWorkflow(BillWorkflow, testInput(money.USD))
+	inv := completedInvoice(t, env)
+
+	require.Equal(t, usd(1999), inv.Bill.Total, "the bill still bills correctly")
+	require.NotNil(t, sealed, "and the sealing write still lands, repairing the row")
+	require.Equal(t, StatusClosed, sealed.Bill.Status)
 }

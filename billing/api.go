@@ -2,17 +2,13 @@ package billing
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
-	workflowpb "go.temporal.io/api/workflow/v1"
-	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 
@@ -65,11 +61,6 @@ func (s *Service) CreateBill(ctx context.Context, params *CreateBillParams) (*Cr
 		WorkflowIDConflictPolicy:                 enums.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
 		WorkflowExecutionErrorWhenAlreadyStarted: true,
 	}
-	if s.searchAttributes {
-		opts.TypedSearchAttributes = temporal.NewSearchAttributes(
-			temporal.NewSearchAttributeKeyKeyword(CustomerIDSearchAttribute).ValueSet(in.CustomerID),
-		)
-	}
 
 	run, err := s.client.ExecuteWorkflow(ctx, opts, workflow.BillWorkflow, in)
 	if err != nil {
@@ -113,6 +104,18 @@ func (s *Service) CreateBill(ctx context.Context, params *CreateBillParams) (*Cr
 func (s *Service) GetBill(ctx context.Context, id string) (*GetBillResponse, error) {
 	if _, _, _, err := ParseBillID(id); err != nil {
 		return nil, err
+	}
+
+	// The projection first. A closed bill's invoice is stored there by the
+	// workflow before it completes, so this answers without replaying history
+	// and keeps answering after Temporal's retention window has taken the
+	// history away. An open bill is not in the projection in any useful detail,
+	// so it falls through to the live query below.
+	if invoice, found, err := storedInvoice(ctx, id); err != nil {
+		return nil, err
+	} else if found {
+		charge := invoice.Charge
+		return &GetBillResponse{Bill: invoice.Bill, Charge: &charge}, nil
 	}
 
 	desc, err := s.client.DescribeWorkflowExecution(ctx, id, "")
@@ -245,10 +248,9 @@ func (s *Service) CloseBill(ctx context.Context, id string) (*CloseBillResponse,
 
 // ListBills lists open and closed bills.
 //
-// This reads Temporal's visibility index rather than a read model of our own.
-// The index knows a workflow's identity, timing and status but not its internal
-// state, so a summary carries no line items or total — fetch a bill by id for
-// those.
+// This reads the projection the bill workflows maintain, so every filter runs
+// in SQL and a page is exactly a page. A summary carries the total but not the
+// line items — fetch a bill by id for those.
 //
 // A listing can be narrowed by status, by customer and by period: from=2026-01
 // with to=2026-06 is the first half of that year, from equal to to is a single
@@ -261,62 +263,19 @@ func (s *Service) ListBills(ctx context.Context, params *ListBillsParams) (*List
 		return nil, err
 	}
 
-	token, err := decodePageToken(params.PageToken)
+	cursor, err := decodePageToken(params.PageToken)
 	if err != nil {
 		return nil, err
 	}
 
-	// Filter by customer at the server when the search attribute registered
-	// successfully; otherwise fall back to filtering the page here.
-	serverSideCustomerID := ""
-	if s.searchAttributes {
-		serverSideCustomerID = q.CustomerID
-	}
-
-	// The filters that run here rather than at the server — the customer, when
-	// the search attribute is missing, and the period, always — can empty a
-	// whole Temporal page. Returning that as an empty page with a continuation
-	// token would make the caller drive the paging loop, so keep fetching until
-	// the page has something in it — bounded, so one request can never turn
-	// into an unbounded scan of the archive.
-	bills := make([]BillSummary, 0, q.PageSize)
-	nextToken := token
-
-	for range maxListFetches {
-		resp, err := s.client.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
-			Query:         visibilityQuery(q.Status, serverSideCustomerID, q.Months),
-			PageSize:      int32(q.PageSize),
-			NextPageToken: nextToken,
-		})
-		if err != nil {
-			return nil, errs.WrapCode(err, errs.Unavailable, "could not list bills")
-		}
-
-		for _, execution := range resp.GetExecutions() {
-			summary, ok := toBillSummary(execution)
-			switch {
-			case !ok:
-				continue
-			case serverSideCustomerID == "" && q.CustomerID != "" && summary.CustomerID != q.CustomerID:
-				continue
-			case !q.Months.Contains(summary.Period):
-				// The server was asked for a slightly wider StartTime window
-				// than the range; this is the exact answer, by the period the
-				// bill carries in its own id.
-				continue
-			}
-			bills = append(bills, summary)
-		}
-
-		nextToken = resp.GetNextPageToken()
-		if len(bills) >= q.PageSize || len(nextToken) == 0 {
-			break
-		}
+	bills, next, err := listBills(ctx, q, cursor)
+	if err != nil {
+		return nil, err
 	}
 
 	return &ListBillsResponse{
 		Bills:         bills,
-		NextPageToken: encodePageToken(nextToken),
+		NextPageToken: encodePageToken(next),
 	}, nil
 }
 
@@ -428,60 +387,9 @@ func toCharge(result workflow.ChargeResult) Charge {
 	}
 }
 
-// toBillSummary projects a visibility record onto a summary, reporting false
-// for anything that is not one of our bills.
-func toBillSummary(execution *workflowpb.WorkflowExecutionInfo) (BillSummary, bool) {
-	id := execution.GetExecution().GetWorkflowId()
-	customerID, currency, period, err := ParseBillID(id)
-	if err != nil {
-		// Should not happen given the WorkflowType filter, but skipping one row
-		// beats failing the whole listing.
-		return BillSummary{}, false
-	}
-
-	summary := BillSummary{
-		ID:         id,
-		CustomerID: customerID,
-		Currency:   string(currency),
-		Period:     period,
-		Status:     summaryStatus(execution.GetStatus()),
-		StartedAt:  execution.GetStartTime().AsTime(),
-	}
-	if closeTime := execution.GetCloseTime(); closeTime != nil {
-		at := closeTime.AsTime()
-		summary.ClosedAt = &at
-	}
-	return summary, true
-}
-
-// summaryStatus maps a workflow execution status onto the bill vocabulary.
-func summaryStatus(status enums.WorkflowExecutionStatus) string {
-	switch status {
-	case enums.WORKFLOW_EXECUTION_STATUS_RUNNING:
-		return string(workflow.StatusOpen)
-	case enums.WORKFLOW_EXECUTION_STATUS_COMPLETED:
-		return string(workflow.StatusClosed)
-	default:
-		// Terminated, failed, timed out: report it rather than forcing it into
-		// open or closed, both of which would be untrue.
-		return strings.ToLower(strings.TrimPrefix(status.String(), "WORKFLOW_EXECUTION_STATUS_"))
-	}
-}
-
-func encodePageToken(token []byte) string {
-	if len(token) == 0 {
-		return ""
-	}
-	return base64.URLEncoding.EncodeToString(token)
-}
-
-func decodePageToken(token string) ([]byte, error) {
-	if token == "" {
-		return nil, nil
-	}
-	decoded, err := base64.URLEncoding.DecodeString(token)
-	if err != nil {
-		return nil, errs.B().Code(errs.InvalidArgument).Msg("malformed page_token").Err()
-	}
-	return decoded, nil
+// moneyDisplay renders a projected total, whose currency arrives as the plain
+// string the row carries rather than as a typed Currency. An unrecognised code
+// falls back to raw minor units rather than inventing a decimal point.
+func moneyDisplay(minorUnits int64, currency string) string {
+	return money.Money{Amount: minorUnits, Currency: money.Currency(currency)}.Decimal()
 }

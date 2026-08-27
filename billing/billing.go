@@ -1,11 +1,15 @@
 // Package billing is a fees API: it opens a bill per customer per billing
 // period, accrues line items onto it, and closes it into an invoice.
 //
-// The bill's state lives in Temporal, not in a database. Each bill is one
-// BillWorkflow execution; line items arrive as signals, reads are served by the
-// workflow's query handler and by Temporal's visibility API, and closing the
-// bill completes the workflow with the invoice as its result. There is no
-// second copy of the truth to keep in step.
+// Temporal is the system of record. Each bill is one BillWorkflow execution;
+// line items arrive as signals, an open bill's figures come from the workflow's
+// query handler, and closing the bill completes the workflow with the invoice
+// as its result.
+//
+// A SQL projection sits alongside it, holding sealed invoices and serving
+// listings. It is written only by the workflows themselves, through the
+// PersistBill activity, so there is still exactly one write path and no pair of
+// writes that can disagree — see store.go for why it has to exist at all.
 //
 // This package holds the Encore surface — the service struct, the endpoints,
 // and the translation between HTTP and Temporal. The deterministic core is in
@@ -14,13 +18,10 @@ package billing
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
-	"go.temporal.io/api/enums/v1"
-	"go.temporal.io/api/operatorservice/v1"
-	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/worker"
@@ -29,14 +30,6 @@ import (
 	"encore.dev"
 	"encore.dev/rlog"
 )
-
-// CustomerIDSearchAttribute lets the list endpoint filter bills by customer at
-// the Temporal server rather than by paging through every workflow. It is
-// registered best-effort at startup; see registerSearchAttributes.
-const CustomerIDSearchAttribute = "CustomerId"
-
-// searchAttributeTimeout bounds the best-effort registration at startup.
-const searchAttributeTimeout = 10 * time.Second
 
 var (
 	envName = encore.Meta().Environment.Name
@@ -59,11 +52,6 @@ var (
 type Service struct {
 	client client.Client
 	worker worker.Worker
-
-	// searchAttributes records whether CustomerIDSearchAttribute is usable, so
-	// the list endpoint can fall back to unfiltered listing rather than send a
-	// query the server will reject.
-	searchAttributes bool
 }
 
 func initService() (*Service, error) {
@@ -76,14 +64,19 @@ func initService() (*Service, error) {
 		return nil, fmt.Errorf("dial temporal at %s: %w", cfg.TemporalHostPort(), err)
 	}
 
-	svc := &Service{
-		client:           c,
-		searchAttributes: registerSearchAttributes(c),
-	}
+	svc := &Service{client: c}
 
 	w := worker.New(c, taskQueue, worker.Options{})
 	w.RegisterWorkflow(workflow.BillWorkflow)
 	w.RegisterActivity(workflow.ChargeBill)
+
+	// Registered under the name the workflow package knows it by. The workflow
+	// calls it by that name rather than by function value, which is what lets
+	// the projection be written from a package the workflow cannot import.
+	w.RegisterActivityWithOptions(PersistBill, activity.RegisterOptions{
+		Name: workflow.PersistBillActivity,
+	})
+
 	if err := w.Start(); err != nil {
 		c.Close()
 		return nil, fmt.Errorf("start temporal worker on %q: %w", taskQueue, err)
@@ -105,44 +98,6 @@ func (s *Service) Shutdown(force context.Context) {
 	}
 	if s.client != nil {
 		s.client.Close()
-	}
-}
-
-// registerSearchAttributes makes CustomerId filterable, reporting whether it is
-// usable afterwards.
-//
-// This is deliberately best-effort. The dev server's SQLite visibility store
-// does not always accept custom attributes, and on Temporal Cloud they are
-// provisioned out of band, so a failure here says nothing about whether the
-// service can bill anyone. Refusing to start over it would be the wrong trade;
-// degrading the list endpoint to unfiltered listing is the right one.
-func registerSearchAttributes(c client.Client) bool {
-	// Bounded, because this runs synchronously inside initService: an
-	// unreachable or wedged Temporal frontend must degrade to the
-	// no-search-attribute path, not hang service startup forever.
-	ctx, cancel := context.WithTimeout(context.Background(), searchAttributeTimeout)
-	defer cancel()
-
-	_, err := c.OperatorService().AddSearchAttributes(ctx, &operatorservice.AddSearchAttributesRequest{
-		Namespace: cfg.TemporalNamespace(),
-		SearchAttributes: map[string]enums.IndexedValueType{
-			CustomerIDSearchAttribute: enums.INDEXED_VALUE_TYPE_KEYWORD,
-		},
-	})
-
-	var alreadyExists *serviceerror.AlreadyExists
-	switch {
-	case err == nil:
-		rlog.Info("registered temporal search attribute", "name", CustomerIDSearchAttribute)
-		return true
-	case errors.As(err, &alreadyExists):
-		// Registered by an earlier boot. Nothing to do.
-		return true
-	default:
-		rlog.Warn("could not register temporal search attribute; "+
-			"listing bills by customer will filter client-side",
-			"name", CustomerIDSearchAttribute, "error", err)
-		return false
 	}
 }
 

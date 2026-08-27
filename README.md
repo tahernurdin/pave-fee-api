@@ -4,7 +4,9 @@ A billing API where **a bill is a Temporal workflow**. Each customer gets one wo
 period; fees accrue onto it as signals; at period end the bill is closed and the workflow completes
 with the invoice as its return value.
 
-There is no database. Temporal is the store of state, not a queue in front of one.
+Temporal is the store of state, not a queue in front of a database. A SQL table sits beside it
+holding sealed invoices and serving listings — written only by the workflows themselves, because a
+completed workflow's history is on a retention clock and an invoice is not.
 
 ---
 
@@ -47,6 +49,29 @@ Modelling the bill as a workflow removes the problem rather than solving it:
 
 Restarting the API mid-period changes nothing, because the state was never in the API.
 
+### …and why there is a database anyway
+
+One property of Temporal cuts against using it as the only store: **a completed workflow's history is
+deleted when the namespace's retention period lapses** — a day on the dev server, at most 90 days on
+Temporal Cloud. An invoice has to outlive that by years. Left alone, `GET /bills/:id` on a closed bill
+would start answering 404 and requirement 5 would quietly decay.
+
+So closed bills are written to Postgres. What keeps this from reintroducing the dual-write problem
+above is *who* writes it: **the API layer never touches the database — only workflow activities do.**
+A write from inside a workflow is retried durably until it commits, so there is no second writer to
+disagree with the first. The argument for having no database was really an argument against writing
+one from two places, and that still holds.
+
+The projection is written exactly twice per bill:
+
+| When | What it records | If it fails |
+|---|---|---|
+| The bill opens | identity, period, `status = open` | logged and abandoned after 5 attempts — the bill still bills, and the write at close repairs the row |
+| The bill seals, **before the workflow completes** | the total, the sealed invoice, `status = closed` | retried indefinitely — giving up would complete the workflow and start the retention clock on the only remaining copy |
+
+Ordering is the whole point of the second row: the durable copy exists before the copy on a clock
+goes away.
+
 ## Architecture
 
 ```
@@ -55,6 +80,7 @@ Restarting the API mid-period changes nothing, because the state was never in th
   ───────────────▶│                                          │
                   │  api.go        endpoints, HTTP ⇄ Temporal│
                   │  validate.go   all the rules (pure)      │
+                  │  store.go      the projection + its DB   │
                   │  billing.go    client + worker lifecycle │
                   └───────┬──────────────────────────▲───────┘
                           │ signal / query / start   │ workflow result
@@ -74,6 +100,14 @@ Restarting the API mid-period changes nothing, because the state was never in th
                   │  Worker (in the Encore process)          │
                   │    BillWorkflow   deterministic core     │
                   │    ChargeBill     mock payment capture   │
+                  │    PersistBill    writes the projection  │
+                  └───────┬──────────────────────────────────┘
+                          │ the only writer
+                          ▼
+                  ┌──────────────────────────────────────────┐
+                  │  Postgres: bills                         │
+                  │    sealed invoices — outlive retention   │
+                  │    the listing's query engine            │
                   └──────────────────────────────────────────┘
 ```
 
@@ -101,6 +135,9 @@ billing/
 ├── validate.go       every validation rule, as free functions; AddLineItemParams
 │                     also gets a Validate(), so Encore rejects a malformed item
 │                     before the handler queries Temporal
+├── store.go          the bills projection: its database, the PersistBill
+│                     activity that is its only writer, and the listing query
+├── migrations/       1_create_bills.up.sql
 ├── types.go          wire types
 ├── config.go/.cue    Temporal address per environment
 ├── money/            exact money type
@@ -117,7 +154,9 @@ workflow tests need neither a Temporal server nor an Encore runtime.
 ## Quick start
 
 **Prerequisites:** Go 1.25.4+ (or any Go with `GOTOOLCHAIN=auto`, the default),
-[Encore](https://encore.dev/docs/install), and the Temporal CLI.
+[Encore](https://encore.dev/docs/install), the Temporal CLI, and **Docker running** — Encore
+provisions the Postgres cluster for the bills projection into it, and does the same for the isolated
+database `encore test` uses.
 
 > The challenge suggests [temporalite](https://github.com/temporalio/temporalite). That repository is
 > **archived**; its successor is the dev server built into the Temporal CLI — the same idea, a single
@@ -161,15 +200,16 @@ Errors use Encore's [`errs`](https://encore.dev/docs/go/primitives/api-errors) p
 | Malformed bill id, bad currency, bad page size or period range | `invalid_argument` | 400 |
 | Unknown bill | `not_found` | 404 |
 | Temporal unreachable | `unavailable` | 503 |
+| The projection cannot be read | `internal` | 500 |
 
 **A bill's id is its Temporal workflow id**: `bill::{customer_id}::{currency}::{YYYY-MM}`. That is
 what makes "one bill per customer per currency per period" an invariant enforced by the Temporal
 server rather than a uniqueness check we have to remember to perform.
 
 Currency belongs in the id, not merely on the bill. A bill holds one currency, so a customer billed in
-both USD and GEL over one month needs two bills — and two bills need two ids. The list endpoint also
-reads customer, currency and period straight back out of the id, so a listing costs one visibility
-call and no per-bill lookups.
+both USD and GEL over one month needs two bills — and two bills need two ids. The id is also the
+projection's primary key, so the uniqueness Temporal enforces and the uniqueness Postgres enforces are
+the same fact rather than two rules that could drift.
 
 ### `POST /bills`
 
@@ -291,14 +331,23 @@ Closing again returns the same invoice — it is idempotent.
 curl "$API/bills?status=closed&customer_id=cust_42"
 ```
 ```json
-{"bills":[{"id":"bill::cust_42::USD::2026-08","customer_id":"cust_42","currency":"USD","period":"2026-08",
-  "status":"closed","started_at":"2026-08-26T02:26:36.390267Z","closed_at":"2026-08-26T02:27:00.919384Z"}]}
+{"bills":[{"id":"bill::cust_final::USD::2026-08","customer_id":"cust_final","currency":"USD","period":"2026-08",
+  "status":"closed","total":{"minor_units":1900,"display":"19.00","currency":"USD"},
+  "started_at":"2026-08-27T00:51:33.728264Z","closed_at":"2026-08-27T00:51:53.755671Z"}]}
 ```
 
 A listing is filtered by `status`, by `customer_id` and by period: `from` and `to` are inclusive
 `YYYY-MM` bounds, so `?from=2026-01&to=2026-06` is the first half of that year and
 `?from=2026-08&to=2026-08` is a single month. Either bound stands on its own. Bills come back newest
 first, `page_size` at a time, and `next_page_token` continues the listing.
+
+Every filter runs in SQL, so a page holds exactly `page_size` bills until the last one, and the token
+is a keyset cursor rather than an offset — a bill opened mid-listing cannot shift a page boundary and
+make a row appear twice or not at all.
+
+`total` is present only on a **closed** bill, where it is the figure that was charged. An open bill's
+items live in its workflow and the projection does not learn the running total until the bill seals,
+so rather than report a stale zero the listing reports nothing; `GET /bills/:id` has the live figure.
 
 **Watch a bill close itself.** Locally `MaxPeriodSeconds` is 60, so any bill closes a minute after it
 is opened. Open one and add nothing further:
@@ -458,14 +507,23 @@ source, so the second execution that at-least-once semantics permit produces the
 of a second charge. A real implementation would pass the bill id as the processor's idempotency key —
 the same idea.
 
+**The projection is a read model, not a second source of truth.** Its rows are derived from workflow
+state and written only by `PersistBill`, an activity the workflow calls. Nothing else writes it — not
+the endpoints, not a migration, not an operator script — which is what keeps "Temporal is the system
+of record" true while still having a table to query. Two consequences worth naming: the row lags the
+workflow by however long the activity takes, and a workflow terminated from outside never writes its
+closing row, so it stays `open` in the projection. Both are properties every read model has, and both
+are listed under limitations.
+
+**`GET /bills/:id` reads the projection first.** A closed bill is served from Postgres with no
+Temporal call at all — verified in a trace: one `SELECT`, 8.4 ms, no `DescribeWorkflowExecution`. That
+is what makes a closed bill readable for as long as the business needs rather than for as long as
+Temporal keeps the history. An open bill is not in the projection in any useful detail, so it falls
+through to the live query handler.
+
 **The task queue is environment-scoped** (`local-billing`, `staging-billing`, …). Environments sharing
 a Temporal cluster must not poll each other's tasks, and locally it stops a worker started by
 `encore test` from stealing work from `encore run`.
-
-**Search attribute registration is best-effort.** `CustomerId` lets the list endpoint filter at the
-server. Registering it can fail on the dev server's SQLite visibility store, and on Temporal Cloud
-attributes are provisioned out of band — neither says anything about whether the service can bill
-anyone. A failure degrades the list endpoint to client-side filtering rather than refusing to start.
 
 **Continue-as-new is the answer at scale, and is out of scope.** Workflow history is bounded — Temporal suggests
 continuing as new around 10k events and hard-limits at roughly 50k. A monthly bill with a few thousand line items sits well inside
@@ -489,6 +547,10 @@ Encore and run under plain `go test` too.
   close with the right total and items; dedupe on a repeated item id; currency mismatch dropped;
   items rejected on a sealed bill; the timer closing the bill with `period_end`; the live query
   mid-flight; zero total skipping the charge; and a failed charge still producing a closed bill.
+  The projection is covered here too — that both writes happen and carry the right contents, that a
+  failed opening write does not harm the bill, and that a failed invoice write refuses to let the
+  workflow complete. The activity is stubbed by name, which is what lets a package that cannot import
+  Encore test the behaviour of a database write.
 - **`billing/validate_test.go`** — every validation rule and the error code it produces, called
   directly as free functions.
 
@@ -503,22 +565,25 @@ Encore and run under plain `go test` too.
   the history — but the HTTP response was optimistic. Closing this properly needs Temporal's Update
   API, where the workflow itself accepts or rejects in one atomic call.
 - **`GET` after `POST /items` may not show the item yet.** That is what 202 is telling you.
-- **The list endpoint has no totals.** It reads Temporal's visibility index, which knows a workflow's
-  identity, timing and status but not its internal state. Fetch a bill by id for its line items.
+- **A listing lags a brand-new bill.** The row is written by an activity, so a bill created
+  milliseconds ago may not be in the next listing. `GET /bills/:id` is immediate either way, because
+  an open bill is read from the workflow itself.
+- **An open bill has no total in a listing, and no line items ever.** The projection is written twice
+  per bill, so it learns the total when the bill seals; `total` is omitted while a bill is open rather
+  than reported as a stale zero. Fetch a bill by id for a running total or for line items.
+- **A workflow terminated from outside stays `open` in the projection.** The closing row is written by
+  the workflow, so a bill killed with `temporal workflow terminate` never writes one. `GET /bills/:id`
+  still reports the truth, because it falls through to Temporal for anything not closed.
 - **`ChargeBill` is a mock.** It logs and returns a reference derived from the bill id.
 - **The worker runs in the Encore process.** It polls only while the service is up. Workflows are
   unaffected — their state is on the Temporal server — but nothing progresses while the API is down.
-- **Search attributes are not backfilled.** If `CustomerId` registration fails at startup, bills
-  created in that window carry no attribute. A later boot that registers it successfully will filter
-  server-side and silently omit those older bills. Backfilling attributes onto existing executions is
-  out of scope here; in production the attribute would be provisioned with the namespace rather than
-  at application startup.
-- **`page_size` is approximate when filtering client-side.** The period range is always trimmed in
-  the API — the server is asked for a slightly wider `StartTime` window than the range, since a bill's
-  period comes from this service's clock and its `StartTime` from Temporal's — and with no search
-  attribute the customer filter runs there too. So the endpoint walks up to ten Temporal pages to fill
-  a page rather than returning an empty one with a continuation token, and a response can hold
-  slightly more than `page_size` bills.
+- **A database outage at close leaves a bill closing rather than closed.** The invoice write retries
+  indefinitely by design, so `POST /bills/:id/close` blocks until Postgres comes back. That is the
+  deliberate trade: a visibly stuck bill beats a completed workflow whose invoice was never durably
+  stored. Closing is idempotent, so a client that gives up and retries later is safe.
+- **The projection is never reconciled.** Nothing sweeps for bills whose closing write is missing
+  because a worker was down for longer than the workflow survived. A production deployment would run a
+  periodic reconciliation over Temporal's visibility index against this table.
 - **No authentication.** The endpoints are `public`. A real deployment would add an
   [auth handler](https://encore.dev/docs/go/develop/auth) and scope bills to the caller.
 
@@ -531,7 +596,7 @@ Encore and run under plain `go test` too.
 | 3a | Closing indicates the total charged | `Invoice.bill.total`, maintained incrementally as items accrue |
 | 3b | Closing indicates all line items charged | `Invoice.bill.line_items` |
 | 4 | Reject line items once closed | Workflow completes on close, so the signal fails → 409; plus an in-workflow guard for the closing race |
-| 5 | Query open and closed bills | `GET /bills/:id` (query handler / workflow result), `GET /bills` (visibility) |
+| 5 | Query open and closed bills | `GET /bills/:id` (projection for closed, query handler for open), `GET /bills` (projection) |
 | 6 | Handle GEL and USD | `billing/money`, one currency per bill, enforced at the API and again in the workflow |
 | — | Use Encore and a local Temporal | Encore service + Temporal CLI dev server |
 | — | Use Temporal signals | `add-line-item`, `close-bill` |

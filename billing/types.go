@@ -148,19 +148,24 @@ type ListBillsParams struct {
 	PageToken string `query:"page_token"`
 }
 
-// BillSummary is the list view of a bill. It comes from Temporal's visibility
-// index, which knows a workflow's identity, timing and status but not its
-// internal state — fetch a bill by id for its line items and total.
+// BillSummary is the list view of a bill, read from the projection the bill
+// workflows maintain.
 //
-// Customer, currency and period are read back out of the bill id rather than
-// fetched, which is the payoff for putting all three in the id: a listing costs
-// one visibility call and no per-bill lookups.
+// Total is present only for a closed bill, where it is the figure that was
+// charged. An open bill accrues items as signals to its workflow, and the
+// projection learns the running total only when the bill seals — so rather than
+// report a stale zero, a listing reports nothing and GET /bills/:id answers
+// with the live figure. Line items are never in a listing either.
+//
+// Status is only ever "open" or "closed": a bill whose charge is still in
+// flight reads as open, because its invoice is not final yet.
 type BillSummary struct {
 	ID         string     `json:"id"`
 	CustomerID string     `json:"customer_id"`
 	Currency   string     `json:"currency"`
 	Period     string     `json:"period"`
 	Status     string     `json:"status"`
+	Total      *Amount    `json:"total,omitempty"`
 	StartedAt  time.Time  `json:"started_at"`
 	ClosedAt   *time.Time `json:"closed_at,omitempty"`
 }
