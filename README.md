@@ -329,7 +329,9 @@ Negative `amount_minor_units` are allowed and represent a credit or adjustment.
 
 ## Walkthrough
 
-Every response below is from a real run.
+Every response below is from a single real run, in this order, captured with `MaxPeriodSeconds` set
+to `0` so that `period_end` shows the true month end rather than the local five-minute cap. Follow it
+with the default local config and every figure is the same except that one.
 
 ```bash
 API=http://localhost:4000
@@ -359,16 +361,50 @@ curl -X POST $API/bills -H 'Content-Type: application/json' \
 ```bash
 curl -X POST "$API/bills/$BILL/items" -H 'Content-Type: application/json' \
   -d '{"description":"API calls","amount_minor_units":1999,"currency":"USD"}'
+```
+```json
+{"bill_id":"bill::cust_42::USD::2026-08","item_id":"99507b22-8a8e-4e20-9bc5-c778c8b79f17",
+  "item":{"id":"99507b22-8a8e-4e20-9bc5-c778c8b79f17","description":"API calls",
+    "amount":{"minor_units":1999,"display":"19.99","currency":"USD"},
+    "added_at":"2026-08-27T09:50:01.929922762Z"}}
+```
+
+`added_at` is the workflow's own clock, so the response is reporting the bill rather than echoing the
+request. No `id` was sent, so the server generated one and an identical second call would be a second
+item.
+
+**Supply your own `id`, and a repeat is `409`** → the key is what makes a retry safe
+
+```bash
 curl -X POST "$API/bills/$BILL/items" -H 'Content-Type: application/json' \
-  -d '{"description":"Storage","amount_minor_units":250,"currency":"USD"}'
+  -d '{"id":"aug-overage","description":"Storage","amount_minor_units":250,"currency":"USD"}'
+```
+```json
+{"bill_id":"bill::cust_42::USD::2026-08","item_id":"aug-overage",
+  "item":{"id":"aug-overage","description":"Storage",
+    "amount":{"minor_units":250,"display":"2.50","currency":"USD"},
+    "added_at":"2026-08-27T09:50:08.808712404Z"}}
+```
+
+Run that exact command again:
+
+```json
+{"code":"already_exists",
+ "message":"line item \"aug-overage\" is already on bill \"bill::cust_42::USD::2026-08\" for 2.50 USD"}
+```
+
+The bill is unchanged and the message names what it holds. A client retrying after a timeout should
+read this as "already applied" — the item is on the bill exactly once either way.
+
+```bash
 curl -X POST "$API/bills/$BILL/items" -H 'Content-Type: application/json' \
   -d '{"description":"Loyalty credit","amount_minor_units":-99,"currency":"USD"}'
 ```
 ```json
-{"bill_id":"bill::cust_42::USD::2026-08","item_id":"1e0ae2b3-95c0-43c9-b590-ce9fa2202811",
-  "item":{"id":"1e0ae2b3-95c0-43c9-b590-ce9fa2202811","description":"API calls",
-    "amount":{"minor_units":1999,"display":"19.99","currency":"USD"},
-    "added_at":"2026-08-26T02:26:41.183422Z"}}
+{"bill_id":"bill::cust_42::USD::2026-08","item_id":"1914a3a2-00f8-44e6-b4fc-9ce9e373b4aa",
+  "item":{"id":"1914a3a2-00f8-44e6-b4fc-9ce9e373b4aa","description":"Loyalty credit",
+    "amount":{"minor_units":-99,"display":"-0.99","currency":"USD"},
+    "added_at":"2026-08-27T09:50:23.373329Z"}}
 ```
 
 **A GEL fee on a USD bill** → `400`
@@ -387,9 +423,14 @@ curl -X POST "$API/bills/$BILL/items" -H 'Content-Type: application/json' \
 curl "$API/bills/$BILL"
 ```
 ```json
-{"bill":{"status":"open","line_items":[ ... 3 items ... ],
-  "total":{"minor_units":2150,"display":"21.50","currency":"USD"}}}
+{"bill":{"id":"bill::cust_42::USD::2026-08","customer_id":"cust_42","currency":"USD",
+  "status":"open","period_start":"2026-08-01T00:00:00Z","period_end":"2026-09-01T00:00:00Z",
+  "line_items":[ ... the three items above, in the order they were accrued ... ],
+  "total":{"minor_units":2150,"display":"21.50","currency":"USD"}},
+ "charge":null}
 ```
+
+The GEL fee is absent: it was refused, not recorded. `charge` is `null` until the bill closes.
 
 **Close** → `200`, with the total and every line item
 
@@ -398,14 +439,14 @@ curl -X POST "$API/bills/$BILL/close"
 ```
 ```json
 {"invoice":{
-  "bill":{"status":"closed","close_reason":"manual",
+  "bill":{"status":"closed","close_reason":"manual","closed_at":"2026-08-27T09:50:45.761744513Z",
     "line_items":[
       {"description":"API calls","amount":{"minor_units":1999,"display":"19.99","currency":"USD"}},
       {"description":"Storage","amount":{"minor_units":250,"display":"2.50","currency":"USD"}},
       {"description":"Loyalty credit","amount":{"minor_units":-99,"display":"-0.99","currency":"USD"}}],
     "total":{"minor_units":2150,"display":"21.50","currency":"USD"}},
-  "charge":{"status":"succeeded","reference":"ch_bill_cust_42_2026-08",
-    "attempted_at":"2026-08-26T02:27:00.890014235Z"}}}
+  "charge":{"status":"succeeded","reference":"ch_bill_cust_42_USD_2026-08",
+    "attempted_at":"2026-08-27T09:50:45.761744513Z"}}}
 ```
 
 Closing again returns the same invoice — it is idempotent.
@@ -422,9 +463,10 @@ Closing again returns the same invoice — it is idempotent.
 curl "$API/bills?status=closed&customer_id=cust_42"
 ```
 ```json
-{"bills":[{"id":"bill::cust_final::USD::2026-08","customer_id":"cust_final","currency":"USD","period":"2026-08",
-  "status":"closed","total":{"minor_units":1900,"display":"19.00","currency":"USD"},
-  "started_at":"2026-08-27T00:51:33.728264Z","closed_at":"2026-08-27T00:51:53.755671Z"}]}
+{"bills":[{"id":"bill::cust_42::USD::2026-08","customer_id":"cust_42","currency":"USD","period":"2026-08",
+  "status":"closed","total":{"minor_units":2150,"display":"21.50","currency":"USD"},
+  "started_at":"2026-08-27T17:49:54.30945+08:00","closed_at":"2026-08-27T17:50:45.761744+08:00"}],
+ "next_page_token":null}
 ```
 
 A listing is filtered by `status`, by `customer_id` and by period: `from` and `to` are inclusive
@@ -496,11 +538,16 @@ signal, and a signal is acknowledged by the Temporal server before the workflow 
 "accepted, durably, and will be applied" was the most that could be claimed. The transport changed
 underneath the contract; the 202 did not become wrong so much as stop being necessary.
 
-**Adding an item costs one round trip, and needs no query.** The bill's currency is the third segment
-of its own id, so `AddLineItem` parses it out of the path rather than asking the workflow for it.
-That matters for more than latency: a query is dispatched to a worker and cannot be answered unless
-one is polling, so reading before writing would have made the *write* path depend on worker
-liveness. An update does not.
+**Adding an item costs one round trip, and needs no read first.** The bill's currency is the third
+segment of its own id, so `AddLineItem` parses it out of the path rather than asking the workflow for
+it. The old shape spent a query discovering a fact the URL already carried, then a signal to do the
+work, and the gap between the two was the race described under limitations. The update does the work
+in one call, and there is no gap to race.
+
+What that does *not* buy is independence from the worker fleet. A query and an update are both
+dispatched to a worker and both go unanswered when none is polling — see
+[Known limitations](#known-limitations). The endpoint needed a live worker before this change too,
+for the query; what went away is a round trip and a race, not a reason to keep workers up.
 
 **A repeated item id is `409 already_exists`, the same as a repeated bill.** The workflow dedupes on
 the item id alone, and a key already on the bill is refused rather than quietly returning the item
@@ -629,11 +676,29 @@ a timer nobody will believe, so development environments cap the period. The rig
 unit tests, where Temporal's test environment skips time and a month-long timer fires instantly —
 `TestBillWorkflow_TimerClosesBillAtPeriodEnd`. The knob is for the demo, not the evidence.
 
-**Signals, not the Update API.** The challenge asks for signals, and they are the right primitive
-here: an accrual is a fire-and-forget fact, and the API layer already validates against live state
-before sending one. Temporal's newer [Update](https://docs.temporal.io/encyclopedia/workflow-message-passing#sending-updates)
-API would let the workflow itself accept-or-reject synchronously, closing the small race described
-under limitations and letting the endpoint honestly return 201. That is the road not taken.
+**[Update](https://docs.temporal.io/encyclopedia/workflow-message-passing#sending-updates) for
+accrual, a signal for close.** These look like the same operation — a message to a running workflow —
+and they take different primitives, which is worth saying why.
+
+An accrual has an answer only the bill can give. Whether the currency matches, whether the key is
+already taken, whether the bill is still open: every one of those is a fact about workflow state, and
+a signal cannot carry the verdict back. That forced the old shape — query the bill, validate against
+what came back, then signal — which duplicated the workflow's rules in the endpoint and left a gap
+between the read and the write for the bill to close in. An update collapses the two: the workflow's
+own validator decides, before anything reaches history, and the answer comes back on the same call.
+The rules end up in one place, and the race has nowhere to happen.
+
+Closing needs none of that, because its answer already arrives by another route. `CloseBill` signals
+and then blocks on the workflow's *result*, and the result is the invoice — the thing the caller
+actually wants, which no update handler could return any sooner, since it does not exist until the
+charge has been attempted. A signal plus a result read is the natural shape for "end this and tell me
+how it went". Modelling it as an update would mean a handler that blocks through a payment retry
+budget to hand back what completion already provides.
+
+The challenge also asks for signals specifically — *"before finally signalling that the end of the
+month has been reached"* — and close is the signal it is describing. Accrual moving to Update is an
+addition on top of that, not a substitution for it: the `add-line-item` signal is still registered
+and still handled, so a bill can be driven entirely by signals from the Temporal CLI.
 
 **Closing completes the workflow.** The alternative is to keep the workflow running forever in a
 `closed` state so it can keep answering queries. Completing is better: it makes "reject items on a
