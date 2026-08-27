@@ -15,7 +15,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
-	"encore.app/billing/money"
+	"encore.app/money"
 )
 
 // chargeActivityOptions govern the payment collection at close.

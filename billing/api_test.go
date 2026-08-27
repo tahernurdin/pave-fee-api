@@ -15,8 +15,8 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 
-	"encore.app/billing/money"
-	"encore.app/billing/workflow"
+	"encore.app/money"
+	"encore.app/workflow"
 	"encore.dev/beta/errs"
 )
 
@@ -45,6 +45,7 @@ type fakeTemporal struct {
 	signalWorkflow  func(context.Context, string, string, string, any) error
 	queryWorkflow   func(context.Context, string, string, string, ...any) (converter.EncodedValue, error)
 	describe        func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error)
+	describeQueue   func(context.Context, string, enums.TaskQueueType) (*workflowservice.DescribeTaskQueueResponse, error)
 }
 
 var _ temporalClient = (*fakeTemporal)(nil)
@@ -89,9 +90,17 @@ func (f *fakeTemporal) DescribeWorkflowExecution(ctx context.Context, workflowID
 	return f.describe(ctx, workflowID, runID)
 }
 
+func (f *fakeTemporal) DescribeTaskQueue(ctx context.Context, taskqueue string, taskqueueType enums.TaskQueueType) (*workflowservice.DescribeTaskQueueResponse, error) {
+	if f.describeQueue == nil {
+		f.t.Helper()
+		f.t.Fatal("unexpected call to DescribeTaskQueue")
+	}
+	return f.describeQueue(ctx, taskqueue, taskqueueType)
+}
+
 func (f *fakeTemporal) Close() {}
 
-// serviceWith returns a Service backed by fake, with no worker.
+// serviceWith returns a Service backed by fake.
 func serviceWith(t *testing.T, fake *fakeTemporal) *Service {
 	t.Helper()
 	fake.t = t

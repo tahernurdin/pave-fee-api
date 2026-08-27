@@ -12,7 +12,7 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/testsuite"
 
-	"encore.app/billing/money"
+	"encore.app/money"
 )
 
 // These tests run entirely inside Temporal's in-memory test environment: no

@@ -14,6 +14,7 @@ completed workflow's history is on a retention clock and an invoice is not.
 
 - [Why the bill is a workflow](#why-the-bill-is-a-workflow)
 - [Architecture](#architecture)
+  - [Two services](#two-services)
 - [Quick start](#quick-start)
 - [API](#api)
 - [Walkthrough](#walkthrough)
@@ -81,8 +82,9 @@ goes away.
   ───────────────▶│                                          │
                   │  api.go        endpoints, HTTP ⇄ Temporal│
                   │  validate.go   all the rules (pure)      │
-                  │  store.go      the projection + its DB   │
-                  │  billing.go    client + worker lifecycle │
+                  │  store.go      the projection's reads    │
+                  │  health.go     is anything executing?    │
+                  │  billing.go    client, graceful shutdown │
                   └───────┬──────────────────────────▲───────┘
                           │ signal / query / start   │ workflow result
                           ▼                          │
@@ -98,7 +100,7 @@ goes away.
                           │ workflow + activity tasks
                           ▼
                   ┌──────────────────────────────────────────┐
-                  │  Worker (in the Encore process)          │
+                  │  Encore service: billingworker           │
                   │    BillWorkflow   deterministic core     │
                   │    ChargeBill     mock payment capture   │
                   │    PersistBill    writes the projection  │
@@ -129,28 +131,84 @@ The bill's lifecycle:
 
 ### Layout
 
+Two services, because they are two workloads: one serves requests, the other executes bills. Details
+of that split, and what it costs, are in [Two services](#two-services).
+
 ```
-billing/
-├── billing.go        //encore:service — Temporal client, worker, graceful shutdown
+billing/              the request side
+├── billing.go        //encore:service — Temporal client, graceful shutdown
 ├── api.go            the five endpoints
+├── health.go         WorkerHealth — is anything polling the queue we publish to?
 ├── validate.go       every validation rule, as free functions; AddLineItemParams
 │                     also gets a Validate(), so Encore rejects a malformed item
 │                     before the handler queries Temporal
-├── store.go          the bills projection: its database, the PersistBill
-│                     activity that is its only writer, and the listing query
+├── store.go          the bills projection: its database, and the listing query.
+│                     Reads only — the writer is in the other service
 ├── migrations/       1_create_bills.up.sql
 ├── types.go          wire types
-├── config.go/.cue    Temporal address per environment
-├── money/            exact money type
-└── workflow/         the deterministic core — imports nothing from Encore
-    ├── workflow.go   BillWorkflow: state machine, signals, query, timer
-    └── activity.go   ChargeBill
+└── config.go/.cue    Temporal address per environment
+
+billingworker/        the execution side
+├── billingworker.go  //encore:service — the worker, its registrations, and
+│                     Health, which names the queue it polls
+├── store.go          PersistBill: the projection's only writer, reaching
+│                     billing's database by name
+└── config.go/.cue    the same Temporal address, resolved separately
+
+workflow/             the deterministic core — imports nothing from Encore
+├── workflow.go       BillWorkflow: state machine, signals, query, timer
+├── activity.go       ChargeBill
+└── types.go          what both services must agree on: signal and query names,
+                      the task queue, the period format
+
+money/                exact money type
+temporalconn/         one way to dial Temporal, for the two services that do
 ```
 
-`billing/workflow` importing nothing from `encore.dev` is a deliberate boundary. Workflow code must be
+`workflow` importing nothing from `encore.dev` is a deliberate boundary. Workflow code must be
 deterministic and replayable, which rules out wall-clock reads, randomness, and calls into the Encore
 runtime. Keeping the rule at a package boundary makes it checkable by inspection — and it is why the
 workflow tests need neither a Temporal server nor an Encore runtime.
+
+It sits at the top level rather than inside a service because both services need it, and because
+Encore treats a package inside a service directory as internal to that service. The same is true of
+`money` and `temporalconn`: a package with no endpoints in it is not a service, so shared code has
+nowhere else to live.
+
+### Two services
+
+`billing` serves HTTP. `billingworker` polls Temporal. They share a task queue, a namespace and a
+database, and nothing else — they do not call each other.
+
+They are separate because they are separate workloads. A worker inside the API process scales with
+request traffic rather than with the number of bills in flight; it shares a blast radius with request
+serving, so an OOM in either kills both; and it cannot be restarted without dropping requests, which
+means a routine API deploy also halts every workflow in progress. It also makes pinned [worker
+versioning](#evolving-the-workflow) absurdly expensive, since draining an old worker would mean
+keeping an entire old API deployment alive for a month.
+
+**Two Encore services is necessary but not sufficient for two processes.** Encore Cloud sets [process
+allocation](https://encore.dev/docs/platform/deploy/environments#process-allocation) per environment
+and can combine services into one process — frequently the right call at small scale, and exactly the
+wrong one here. Splitting the code and leaving allocation combined buys nothing.
+
+The split costs one thing, worth naming precisely. While the worker ran in the API process, the two
+could not disagree about which queue they used: it was one variable. They are now two services with
+two `config.cue` files, and Encore config is per-service, so nothing checks that they match. If they
+drift — or if `billingworker` simply fails to start — nothing *looks* broken. `POST /bills` still
+answers 201, the workflow is still created, and every bill sits at its first task indefinitely.
+
+`GET /billing/worker-health` makes that loud. It asks Temporal how many workers are polling the queue
+*this service publishes to* and fails with 503 when the answer is zero. Asking the server rather than
+asking the worker is the point: a worker can be perfectly healthy on the wrong queue, and a liveness
+check aimed at it would say so. `GET /billingworker/health` answers the other half — the queue and
+namespace the worker actually polls — so the two replies side by side are the diagnosis rather than
+just the alarm. Both are private endpoints: operational signals, not part of the fees API.
+
+One thing the split does not change: the projection still has exactly one writer. `PersistBill` moved
+to `billingworker` because that is where activities execute, and `billing` now only reads. The
+database is declared in `billing`, which owns the schema and the migrations; the worker reaches it
+with `sqldb.Named("billing")`.
 
 ## Quick start
 
@@ -190,6 +248,10 @@ encore test ./...   # all tests
 | `POST` | `/bills/:id/items` | Accrue a line item | **202** |
 | `POST` | `/bills/:id/close` | Close and return the invoice | 200 |
 | `GET` | `/bills` | List bills | 200 |
+
+Two private endpoints sit alongside these — `GET /billing/worker-health` and
+`GET /billingworker/health`. They are operational signals rather than part of the fees API, and are
+covered in [Two services](#two-services).
 
 Errors use Encore's [`errs`](https://encore.dev/docs/go/primitives/api-errors) package:
 
@@ -571,6 +633,12 @@ bill instead of reporting the zero the row still carries.
 a Temporal cluster must not poll each other's tasks, and locally it stops a worker started by
 `encore test` from stealing work from `encore run`.
 
+Since the [split](#two-services) it is also the contract between the two services, so it is derived by
+`workflow.TaskQueue` and both of them call it. Deriving beats configuring here: the queue name is the
+one string whose disagreement is invisible, and a function neither service can override cannot
+disagree. The Temporal address and namespace get no such protection — they are per-service config, and
+`GET /billing/worker-health` exists because of it.
+
 **Continue-as-new is the answer at scale, and is out of scope here.**
 
 Temporal never stores the workflow's variables. `LineItems` and `Total` live only in worker memory;
@@ -579,7 +647,7 @@ That is exactly what makes a bill durable — any worker can pick one up and rec
 means a bill's history is append-only and only ever grows.
 
 Each line item costs four events. From
-[`testdata/manual_close.json`](billing/workflow/testdata/manual_close.json), events 13–16 are one
+[`testdata/manual_close.json`](workflow/testdata/manual_close.json), events 13–16 are one
 `POST /bills/:id/items`:
 
 ```
@@ -679,10 +747,11 @@ sequence, which is the point at which this section stops being theory.
 `VersioningBehavior: Pinned` lets in-flight bills finish on the exact build they started on, so no
 branches ever accumulate in the code. For month-long workflows that is arguably the better model, and
 it is the direction Temporal has been moving. The cost here is deployment shape rather than code: an
-old worker has to stay alive until its bills drain, and because this worker runs *inside* the Encore
-service, that means keeping an old service deployment running for a month. Patching keeps one
-deployment and pays in code instead, which is the cheaper trade at this size — but the choice would be
-worth revisiting with real traffic.
+old worker has to stay alive until its bills drain, which means running two `billingworker`
+deployments for a month. That is the cost the [service split](#two-services) brought down to something
+payable — while the worker lived in the API process it would have meant pinning a month-old copy of
+the API alongside it. Patching still keeps one deployment and pays in code instead, which remains the
+cheaper trade at this size, but the choice is now a real one rather than a foregone conclusion.
 
 ## Testing
 
@@ -690,13 +759,13 @@ worth revisiting with real traffic.
 encore test ./...
 ```
 
-`encore test` rather than `go test` for the `billing` package: `encore.Meta()` runs at package init
-and panics outside the Encore runtime. `billing/money` and `billing/workflow` import nothing from
+`encore test` rather than `go test` for the `billing` and `billingworker` packages: `encore.Meta()`
+runs at package init and panics outside the Encore runtime. `money` and `workflow` import nothing from
 Encore and run under plain `go test` too.
 
-- **`billing/money`** — cross-currency refusal in both directions, `int64` overflow at both bounds,
+- **`money`** — cross-currency refusal in both directions, `int64` overflow at both bounds,
   negative amounts as credits, and decimal rendering at `MaxInt64`/`MinInt64`.
-- **`billing/workflow`** — the state machine under Temporal's in-memory test environment. No server,
+- **`workflow`** — the state machine under Temporal's in-memory test environment. No server,
   no Encore, and a mock clock, so a month-long durable timer fires instantly. Covers: accrue and
   close with the right total and items; dedupe on a repeated item id; currency mismatch dropped;
   items rejected on a sealed bill; the timer closing the bill with `period_end`; the live query
@@ -705,9 +774,9 @@ Encore and run under plain `go test` too.
   failed opening write does not harm the bill, and that a failed invoice write refuses to let the
   workflow complete. The activity is stubbed by name, which is what lets a package that cannot import
   Encore test the behaviour of a database write.
-- **`billing/workflow/replay_test.go`** — determinism regression tests. Three real histories, captured
+- **`workflow/replay_test.go`** — determinism regression tests. Three real histories, captured
   from bills run end to end against a Temporal server and committed under
-  [`billing/workflow/testdata/`](billing/workflow/testdata/), are replayed against the current code.
+  [`workflow/testdata/`](workflow/testdata/), are replayed against the current code.
   They cover the three distinct command sequences a bill can produce: a manual close with a charge, a
   close from the durable timer (`TIMER_FIRED` rather than `TIMER_CANCELED`), and a zero-total bill that
   skips the charge activity entirely. Replay executes no activities and needs no server, so these run
@@ -718,7 +787,7 @@ Encore and run under plain `go test` too.
 
   ```bash
   temporal workflow show --workflow-id 'bill::cust_42::USD::2026-08' --output json \
-    > billing/workflow/testdata/<name>.json
+    > workflow/testdata/<name>.json
   ```
 
   Capture against a warm app — a cold start records `WORKFLOW_TASK_TIMED_OUT` events that make a noisy
@@ -727,7 +796,7 @@ Encore and run under plain `go test` too.
 - **`billing/validate_test.go`** — every validation rule and the error code it produces, called
   directly as free functions.
 - **`billing/api_test.go`** — the endpoints themselves, over a fake Temporal client. The service
-  depends on a six-method `temporalClient` interface rather than on `client.Client`, so a test can
+  depends on a seven-method `temporalClient` interface rather than on `client.Client`, so a test can
   construct a `Service` by hand and drive the branches a real server will not produce on demand: a
   signal landing on a workflow that completed a millisecond earlier (409, not 404), the
   `NotFound`/`Describe` dance that makes closing idempotent, a bill whose workflow was terminated by an
@@ -736,6 +805,12 @@ Encore and run under plain `go test` too.
 
   Also verified to bite: removing the branch that turns a signal `NotFound` into a 409 fails exactly
   one test, with `error code = unavailable, want aborted`.
+- **`billing/health_test.go`** — the same fake, for the case the [split](#two-services) created:
+  Temporal answering perfectly well and reporting nobody polling. That is the one state no other test
+  can distinguish from a healthy system, and the fake is the only way to produce it on demand. Also
+  covers a poller count reaching the response, and an unreachable frontend staying distinguishable
+  from an idle queue — both are 503, and sending whoever is on call to the wrong service is the whole
+  cost of confusing them.
 
 ## Known limitations
 
@@ -766,8 +841,14 @@ Encore and run under plain `go test` too.
   fail on a command-sequence change; deciding whether it needs a `workflow.GetVersion` guard, and
   removing that guard once the old bills have drained, is a judgement call nothing here automates. See
   [Evolving the workflow](#evolving-the-workflow).
-- **The worker runs in the Encore process.** It polls only while the service is up. Workflows are
-  unaffected — their state is on the Temporal server — but nothing progresses while the API is down.
+- **Nothing enforces that `billing` and `billingworker` are configured alike.** Encore config is
+  per-service, so the Temporal address and namespace are duplicated in two `config.cue` files that
+  must agree. When they don't, bills are created and never executed, and every endpoint keeps
+  answering normally. `GET /billing/worker-health` reports it, but only if something asks — nothing
+  here polls it. See [Two services](#two-services).
+- **Nothing here guarantees the two services land in separate processes.** That is Encore Cloud's
+  per-environment process allocation, set outside this repo. Combined allocation puts the worker back
+  in the API process and quietly restores every problem the split was for.
 - **Closing holds the request for as long as collection takes, and that can be minutes.** The charge
   activity allows five attempts with backoff on a 30-second timeout, so a payment processor that is
   timing out rather than refusing drags the close request to roughly **2m45s** — well past what most
@@ -815,7 +896,7 @@ Encore and run under plain `go test` too.
 | 3b | Closing indicates all line items charged | `Invoice.bill.line_items` |
 | 4 | Reject line items once closed | Workflow completes on close, so the signal fails → 409; plus an in-workflow guard for the closing race |
 | 5 | Query open and closed bills | `GET /bills/:id` (projection for closed, query handler for open), `GET /bills` (projection) |
-| 6 | Handle GEL and USD | `billing/money`, one currency per bill, enforced at the API and again in the workflow |
+| 6 | Handle GEL and USD | `money`, one currency per bill, enforced at the API and again in the workflow |
 | — | Use Encore and a local Temporal | Encore service + Temporal CLI dev server |
 | — | Use Temporal signals | `add-line-item`, `close-bill` |
 | — | Readme | this file |

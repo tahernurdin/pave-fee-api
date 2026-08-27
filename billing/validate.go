@@ -5,8 +5,8 @@ import (
 	"strings"
 	"time"
 
-	"encore.app/billing/money"
-	"encore.app/billing/workflow"
+	"encore.app/money"
+	"encore.app/workflow"
 	"encore.dev/beta/errs"
 )
 
@@ -19,8 +19,10 @@ import (
 const (
 	billIDPrefix    = "bill"
 	billIDSeparator = "::"
-	// periodLayout renders the period as YYYY-MM.
-	periodLayout = "2006-01"
+	// periodLayout renders the period as YYYY-MM. Taken from the workflow
+	// package rather than spelled again here, because the worker service formats
+	// the same period into the same projection column.
+	periodLayout = workflow.PeriodLayout
 	// periodHint is periodLayout written the way a human reads it, for error
 	// messages. Showing a client Go's reference-time layout would be noise.
 	periodHint = "YYYY-MM"

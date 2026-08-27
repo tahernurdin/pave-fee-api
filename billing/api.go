@@ -12,8 +12,8 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 
-	"encore.app/billing/money"
-	"encore.app/billing/workflow"
+	"encore.app/money"
+	"encore.app/workflow"
 	"encore.dev/beta/errs"
 	"encore.dev/rlog"
 )

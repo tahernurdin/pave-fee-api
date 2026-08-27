@@ -7,7 +7,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 
-	"encore.app/billing/money"
+	"encore.app/money"
 )
 
 func newActivityEnv(t *testing.T) *testsuite.TestActivityEnvironment {

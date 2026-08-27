@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"encore.app/billing/money"
+	"encore.app/money"
 	"encore.dev/beta/errs"
 )
 

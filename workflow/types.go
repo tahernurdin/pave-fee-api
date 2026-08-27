@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"encore.app/billing/money"
+	"encore.app/money"
 )
 
 // Signal and query names. They are part of the workflow's contract with the
@@ -22,6 +22,25 @@ const (
 
 // WorkflowType is the registered name of BillWorkflow.
 const WorkflowType = "BillWorkflow"
+
+// PeriodLayout renders a billing period as YYYY-MM.
+//
+// It lives here because the period is part of a bill's identity — the bill id
+// embeds it — so the API that builds ids and the projection that indexes them
+// have to spell it the same way.
+const PeriodLayout = "2006-01"
+
+// TaskQueue is the queue a bill's workflow and activities are dispatched on,
+// scoped to an environment so that environments sharing a Temporal cluster
+// cannot poll each other's tasks. Locally this also keeps a worker started by
+// `encore test` from stealing work from `encore run`.
+//
+// It is derived here, from a package both sides import, because it is the one
+// string the API and the worker must agree on and the only one whose
+// disagreement is silent: the API would keep opening bills onto a queue nobody
+// polls, answering 201 the whole time. See billingworker.Health, which is what
+// turns that silence into a failing check.
+func TaskQueue(envName string) string { return envName + "-billing" }
 
 // PersistBillActivity is the registered name of the activity that maintains the
 // SQL projection of a bill.

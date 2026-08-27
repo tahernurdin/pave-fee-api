@@ -22,7 +22,7 @@ the challenge raises explicitly).
 | 3 | Close an active bill, showing total (3a) and all line items (3b) | `POST /bills/:id/close` → `close-bill` signal; workflow returns `Invoice` |
 | 4 | Reject line item addition once closed | Workflow completes on close, so the signal fails → 409; plus an in-workflow guard for the close race |
 | 5 | Query open and closed bills | `GET /bills/:id` (query handler / workflow result), `GET /bills` (Temporal visibility) |
-| 6 | Handle GEL and USD | `billing/money`, one currency per bill, enforced at API and in the workflow |
+| 6 | Handle GEL and USD | `money`, one currency per bill, enforced at API and in the workflow |
 
 ## Locked decisions
 
@@ -40,6 +40,9 @@ the challenge raises explicitly).
 - **Explicit 201/202** via Encore's `encore:"httpstatus"` struct tag. The challenge asks "what are the
   correct semantics for the API?", so it is worth an extra response field.
 - **`billing/money/`** as a service sub-package, not a top-level package.
+  *Superseded:* splitting the worker into its own service left `money` and `workflow` needing two
+  importers, and a package inside a service directory is internal to that service. Both are top-level
+  packages now. See [Two services](README.md#two-services).
 
 ## Encore-specific constraints this plan is built around
 
@@ -50,14 +53,18 @@ These are the things that are wrong *as Encore code* if you write the obvious th
 2. **There is no 422 in Encore.** `errs`' code table maps `InvalidArgument`, `FailedPrecondition` and
    `OutOfRange` all to **400**. 409 comes from `AlreadyExists` or `Aborted`. So: duplicate bill →
    `AlreadyExists` (409), add-to-closed → `Aborted` (409), currency mismatch → `InvalidArgument` (400).
-3. **Workflows live in a sub-package** (`billing/workflow/`), per the official Encore→Temporal guide.
-   Keeps deterministic workflow code out of the Encore-instrumented service package — no `rlog`, no
-   API calls, no `time.Now()` inside a workflow.
+3. **Workflows live outside the service package** (`workflow/`), per the official Encore→Temporal
+   guide, which puts it in a sub-package. Keeps deterministic workflow code out of the
+   Encore-instrumented service package — no `rlog`, no API calls, no `time.Now()` inside a workflow.
+   It ended up top-level rather than under `billing/` once the worker became its own service: a
+   sub-package is internal to the service it sits in, and two services need this one.
 4. **Service struct init dials Temporal.** Any test that calls a `*Service` method triggers
    `initService`. So all validation lives in free functions in `validate.go`, tested directly, and the
    workflow tests live in a package with no Encore service at all.
 5. **Task queue is environment-prefixed** (`encore.Meta().Environment.Name + "-billing"`), per the
-   guide, so a stray `encore test` worker cannot steal tasks from `encore run`.
+   guide, so a stray `encore test` worker cannot steal tasks from `encore run`. Since the service
+   split it is derived by `workflow.TaskQueue`, which both services call — the queue name is the one
+   thing they cannot be allowed to configure apart.
 6. **Temporal host comes from `config.Load` + `config.cue`**, so local uses `localhost:7233` and cloud
    environments point elsewhere without a code change.
 7. **Custom search attributes are best-effort.** Registering `CustomerId` can fail against the dev
@@ -75,24 +82,32 @@ pave-fee-api/
 ├── go.mod                      # module encore.app
 ├── PLAN.md / tasks/            # this plan and its task breakdown
 ├── README.md
-└── billing/
-    ├── billing.go              # //encore:service — Temporal client + worker, Shutdown
-    ├── api.go                  # 5 endpoints, thin: validate → start / signal / query
-    ├── validate.go             # free functions — the unit-testable half of api.go
-    ├── validate_test.go
-    ├── types.go                # API request/response structs
-    ├── config.go + config.cue  # TemporalServer host per environment
-    ├── money/                  # exact money type (int64 minor units + currency)
-    │   ├── money.go
-    │   └── money_test.go
-    └── workflow/               # deterministic core — imports nothing from Encore
-        ├── types.go            # BillInput, LineItem, BillState, Invoice, signal payloads
-        ├── workflow.go         # BillWorkflow: state machine, signals, query, timer
-        ├── activity.go         # ChargeBill (mock payment collection)
-        └── workflow_test.go    # testsuite.WorkflowTestSuite — no server needed
+├── billing/                    # the request side
+│   ├── billing.go              # //encore:service — Temporal client, Shutdown
+│   ├── api.go                  # 5 endpoints, thin: validate → start / signal / query
+│   ├── health.go               # WorkerHealth — private, is anyone polling our queue?
+│   ├── validate.go             # free functions — the unit-testable half of api.go
+│   ├── validate_test.go
+│   ├── store.go                # the projection's database and its reads
+│   ├── migrations/
+│   ├── types.go                # API request/response structs
+│   └── config.go + config.cue  # TemporalServer host per environment
+├── billingworker/              # the execution side, its own process
+│   ├── billingworker.go        # //encore:service — the worker and its registrations
+│   ├── store.go                # PersistBill — the projection's only writer
+│   └── config.go + config.cue
+├── money/                      # exact money type (int64 minor units + currency)
+│   ├── money.go
+│   └── money_test.go
+├── temporalconn/               # one way to dial Temporal, for both services
+└── workflow/                   # deterministic core — imports nothing from Encore
+    ├── types.go                # BillInput, LineItem, BillState, Invoice, signal payloads
+    ├── workflow.go             # BillWorkflow: state machine, signals, query, timer
+    ├── activity.go             # ChargeBill (mock payment collection)
+    └── workflow_test.go        # testsuite.WorkflowTestSuite — no server needed
 ```
 
-Imports are `encore.app/billing/money` and `encore.app/billing/workflow` (module is `encore.app`).
+Imports are `encore.app/money` and `encore.app/workflow` (module is `encore.app`).
 
 ## Domain model
 
@@ -137,7 +152,7 @@ Imports are `encore.app/billing/money` and `encore.app/billing/workflow` (module
 ## Verification
 
 1. `encore test ./...` — money, workflow and validation suites green. The workflow tests must pass
-   with **no Temporal server running**; that proves no Encore coupling leaked into `billing/workflow`.
+   with **no Temporal server running**; that proves no Encore coupling leaked into `workflow`.
 2. `temporal server start-dev`, then `encore check` — compiles, boots, all services healthy.
 3. End-to-end: create USD bill → 201; add 3 items → 202; add a GEL item → 400; `GET` shows the running
    total; close → 200 with total + all items; add again → 409; duplicate create → 409;
