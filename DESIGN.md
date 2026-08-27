@@ -289,10 +289,38 @@ and closed workflows can still be queried by replay, so nothing is lost.
 bill on the 15th and that customer-and-currency pair is done for the month: a late
 `POST /bills/:id/items` is a 409 because the workflow has completed, and a second `POST /bills` is a
 409 because the period is derived from the clock, so the new bill's id names the same month the
-closed one does and `REJECT_DUPLICATE` refuses it. That is the invoice model taken seriously: an
-issued invoice is immutable, and a charged period quietly reopening is precisely what the reuse
-policy exists to prevent. A fee that genuinely lands in the gap belongs on the next period's bill,
-which is where the next create will put it.
+closed one does. That is the invoice model taken seriously: an issued invoice is immutable, and a
+billed period quietly reopening is what the create path exists to prevent. A fee that genuinely
+lands in the gap belongs on the next period's bill, which is where the next create will put it.
+
+**Two checks refuse that second create, and they are not redundant.** Temporal's
+`WorkflowIDConflictPolicy: FAIL` arbitrates the race — one create wins the id, concurrent ones get a
+409 — but it can only speak for as long as the execution record exists, and that record is on the
+same retention clock the projection was built to outlive. Once it is purged, a create for that month
+would start a fresh run under the id of a bill that has already been charged, and the new run's close
+would overwrite the sealed invoice. So the durable half of the rule is a projection read at the top
+of `CreateBill`: a row carrying an invoice means the month was billed, and the create is refused
+whatever Temporal still remembers. This is the same lesson as `CloseBill`'s idempotency — a promise
+enforced only against the history lasts only as long as the history.
+
+**The reuse policy is `ALLOW_DUPLICATE_FAILED_ONLY`, not `REJECT_DUPLICATE`.** They differ on exactly
+one thing: a run that closed *without* completing. Every bill that closes normally completes — the
+invoice is the workflow's return value — so both policies refuse that id, and the invariant above is
+untouched. What `REJECT_DUPLICATE` adds is refusing ids whose run failed, timed out or was
+terminated, and since the id is derived from customer, currency and month, there is no second address
+to retry at: the customer-month becomes unbillable. That is not hypothetical. The invoice write
+retries forever precisely so a database outage leaves a bill *visibly stuck rather than quietly
+unrecoverable* — and the only tool for a stuck workflow is `terminate`, which under `REJECT_DUPLICATE`
+converts the one into the other at the moment the operator acts. The history cap does the same thing
+without an operator. A run that died unsealed wrote no invoice, so nothing it left behind is worth
+protecting, and its open projection row is simply upserted by the run that replaces it.
+
+One window survives, and it is worth naming: the invoice row commits *before* the workflow completes,
+so a terminate landing in that gap leaves a `Terminated` run with a sealed invoice already in
+Postgres. The projection read catches it on the create path — that is the point of doing the check
+there rather than trusting the policy — but a bill driven straight from the Temporal CLI would
+bypass it. Closing that properly means keying the projection by run id, which is the same conclusion
+the sequence-segment discussion below reaches by another route.
 
 If production ever needed a same-month bill after an early close, the change is a sequence segment
 in the id — `bill::cust_42::USD::2026-08::2`, a supplementary invoice for the same period. This

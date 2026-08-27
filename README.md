@@ -197,6 +197,7 @@ Errors use Encore's [`errs`](https://encore.dev/docs/go/primitives/api-errors) p
 | Situation | Code | HTTP |
 |---|---|---|
 | Bill already exists for that customer, currency and period | `already_exists` | 409 |
+| Bill for that period is already closed, and a billed period does not reopen | `already_exists` | 409 |
 | Line item on a closed bill | `aborted` | 409 |
 | Repeated line item id | `already_exists` | 409 |
 | Currency does not match the bill | `invalid_argument` | 400 |
@@ -409,7 +410,9 @@ Encore and run under plain `go test` too.
   Temporal client. The fake drives branches a real server will not produce on demand: an add landing
   on a workflow that completed a millisecond earlier (409, not 404), the `NotFound`/`Describe` dance
   that makes closing idempotent, Temporal reporting nobody polling the queue, and the full
-  error-to-HTTP-code table.
+  error-to-HTTP-code table. Both halves of the create guard are pinned too — a sealed month refused
+  from the projection with no Temporal call at all, and a month whose run died unsealed starting
+  again under the same id.
 - **`billstore`** — against real Postgres, one `et.NewTestDatabase()` per test: the `ON CONFLICT`
   guard that stops a late opening write from reverting a closed bill, and the keyset comparison that
   decides where a page resumes. Both verified by mutation — four plausible rewrites each fail these
@@ -438,7 +441,10 @@ The sharpest ones; the full list with reasoning is in
 - **A listing lags a brand-new bill**, and an open bill has no total in a listing and no line items
   ever. `GET /bills/:id` is immediate and complete either way.
 - **A workflow terminated from outside stays `open` in the projection**, and the projection is never
-  reconciled.
+  reconciled. That month can be created again — a run that died unsealed billed nothing — and the new
+  run upserts the stale row. What is not recoverable is a terminate that lands in the moment between
+  the invoice being written and the workflow completing: `POST /bills` refuses the month from the
+  projection, correctly, but a bill driven straight from the Temporal CLI would not be.
 - **`ChargeBill` is a mock.** It logs and returns a reference derived from the bill id.
 - **Nothing enforces that `billing` and `billingworker` are configured alike**, and nothing here
   guarantees they land in separate processes — that is Encore Cloud allocation, set outside this repo.

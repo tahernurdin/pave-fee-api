@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -200,6 +201,36 @@ func openBill() workflow.BillState {
 	}
 }
 
+// createInput resolves the bill a create for this customer would open, so a
+// test can seed the projection under the id the endpoint is about to derive
+// from the clock rather than hard-coding a month that goes stale.
+func createInput(t *testing.T, customerID string) workflow.BillInput {
+	t.Helper()
+
+	in, err := ParseCreateBill(&CreateBillParams{CustomerID: customerID, Currency: "USD"},
+		time.Now(), maxPeriod)
+	if err != nil {
+		t.Fatalf("resolve the bill input for %s: %v", customerID, err)
+	}
+	return in
+}
+
+// projectedBill is the state a bill workflow hands the projection when it opens:
+// identity and period, nothing accrued.
+func projectedBill(in workflow.BillInput) workflow.BillState {
+	return workflow.BillState{
+		BillID:      in.BillID,
+		CustomerID:  in.CustomerID,
+		Currency:    in.Currency,
+		Status:      workflow.StatusOpen,
+		PeriodStart: in.PeriodStart,
+		PeriodEnd:   in.PeriodEnd,
+		OpenedAt:    in.PeriodStart,
+		LineItems:   []workflow.LineItem{},
+		Total:       money.Zero(in.Currency),
+	}
+}
+
 func validItem() *AddLineItemParams {
 	return &AddLineItemParams{
 		Description:      "API calls",
@@ -257,6 +288,85 @@ func TestCreateBillRejectsADuplicatePeriod(t *testing.T) {
 	requireCode(t, err, errs.AlreadyExists)
 	if meta := errs.Meta(err); meta["currency"] != "USD" {
 		t.Errorf("error metadata = %v, want the currency recorded", meta)
+	}
+}
+
+// A month whose invoice is already sealed does not reopen — and the check that
+// says so has to be the projection rather than the reuse policy. The policy is
+// enforced against Temporal's execution record, which retention eventually
+// takes; once it is gone a create for the same month would start a fresh run
+// under the same id, and that run's close would overwrite an invoice that has
+// already been charged.
+//
+// The fake has no methods wired, so any call into Temporal fails the test at the
+// call site: this asserts the create was refused before it ever got there.
+func TestCreateBillRefusesAMonthWhoseInvoiceIsSealed(t *testing.T) {
+	t.Parallel()
+
+	in := createInput(t, "cust_sealed")
+	closedAt := in.PeriodStart.Add(24 * time.Hour)
+
+	sealed := projectedBill(in)
+	sealed.Status = workflow.StatusClosed
+	sealed.CloseReason = workflow.CloseReasonManual
+	sealed.ClosedAt = &closedAt
+	sealed.Total = money.Money{Amount: 2150, Currency: money.USD}
+
+	charge := workflow.ChargeResult{Status: workflow.ChargeSucceeded, Reference: "ch_sealed"}
+	if err := store.Upsert(context.Background(), sealed, &charge); err != nil {
+		t.Fatalf("seed the projection: %v", err)
+	}
+
+	svc := serviceWith(t, &fakeTemporal{})
+
+	_, err := svc.CreateBill(context.Background(),
+		&CreateBillParams{CustomerID: "cust_sealed", Currency: "USD"})
+
+	requireCode(t, err, errs.AlreadyExists)
+	if meta := errs.Meta(err); meta["status"] != string(workflow.StatusClosed) {
+		t.Errorf("error metadata = %v, want the bill reported closed", meta)
+	}
+}
+
+// The recovery that costs nothing to allow: a run that died without sealing —
+// terminated by an operator unwedging it, or by Temporal's history cap — left an
+// open row and no invoice. The month was never billed, so the create must be
+// able to start a fresh run under the same id, which is only possible because
+// the reuse policy stops at completed runs.
+func TestCreateBillReopensAMonthWhoseRunDiedUnsealed(t *testing.T) {
+	t.Parallel()
+
+	in := createInput(t, "cust_terminated")
+
+	if err := store.Upsert(context.Background(), projectedBill(in), nil); err != nil {
+		t.Fatalf("seed the projection: %v", err)
+	}
+
+	var started client.StartWorkflowOptions
+	svc := serviceWith(t, &fakeTemporal{
+		executeWorkflow: func(_ context.Context, opts client.StartWorkflowOptions, _ any, _ ...any) (client.WorkflowRun, error) {
+			started = opts
+			return fakeRun{}, nil
+		},
+	})
+
+	resp, err := svc.CreateBill(context.Background(),
+		&CreateBillParams{CustomerID: "cust_terminated", Currency: "USD"})
+	if err != nil {
+		t.Fatalf("CreateBill: %v", err)
+	}
+	if resp.HTTPStatus != http.StatusCreated {
+		t.Errorf("status = %d, want %d", resp.HTTPStatus, http.StatusCreated)
+	}
+
+	// The two settings that decide what a duplicate id means, pinned here
+	// because a revert to REJECT_DUPLICATE is invisible until an operator
+	// terminates a bill and finds the customer-month unbillable.
+	if got := started.WorkflowIDReusePolicy; got != enums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY {
+		t.Errorf("reuse policy = %v, want ALLOW_DUPLICATE_FAILED_ONLY so a dead run's id can be reused", got)
+	}
+	if got := started.WorkflowIDConflictPolicy; got != enums.WORKFLOW_ID_CONFLICT_POLICY_FAIL {
+		t.Errorf("conflict policy = %v, want FAIL so a bill that is still running is refused", got)
 	}
 }
 

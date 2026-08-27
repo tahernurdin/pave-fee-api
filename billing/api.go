@@ -21,10 +21,16 @@ import (
 // CreateBill opens a bill for a customer's billing period.
 //
 // The bill's id doubles as its Temporal workflow id, so "one bill per customer
-// per currency per period" is enforced by the Temporal server rather than by a
-// uniqueness check we have to remember to perform. A second create for the same
-// three is refused with 409 rather than quietly reopening a period that may
-// already have been charged.
+// per currency per period" is arbitrated by the Temporal server rather than by
+// a uniqueness check that could race. A second create for the same three is
+// refused with 409 rather than quietly reopening a period that may already have
+// been charged.
+//
+// Temporal cannot be the whole of that guarantee, though, because it enforces
+// it against the execution record and that record is on a retention clock. The
+// half that has to outlive retention — a month whose invoice is already issued
+// does not reopen — is read from the projection below, which is the same copy
+// GetBill and CloseBill answer from.
 //
 // Currency is part of that identity, which is what lets a customer be billed in
 // USD and GEL over the same month: two bills, each with one currency and one
@@ -41,6 +47,23 @@ func (s *Service) CreateBill(ctx context.Context, params *CreateBillParams) (*Cr
 		return nil, err
 	}
 
+	// An issued invoice is immutable, and this is the check that says so for
+	// longer than Temporal remembers the bill. A row with an invoice on it means
+	// the month was sealed and its charge settled, so the period is finished
+	// whatever the reuse policy below still knows about the run.
+	//
+	// An open bill has a row here too, with no invoice on it, so it falls
+	// through to the start below and is refused there as a running duplicate.
+	if _, sealed, err := storedInvoice(ctx, in.BillID); err != nil {
+		return nil, err
+	} else if sealed {
+		return nil, errs.B().Code(errs.AlreadyExists).
+			Meta("bill_id", in.BillID, "currency", string(in.Currency),
+				"status", string(workflow.StatusClosed)).
+			Msgf("the %s bill for customer %q in period %s is closed; a billed period does not reopen",
+				in.Currency, in.CustomerID, in.PeriodStart.Format(periodLayout)).Err()
+	}
+
 	opts := client.StartWorkflowOptions{
 		ID:        in.BillID,
 		TaskQueue: taskQueue,
@@ -48,16 +71,27 @@ func (s *Service) CreateBill(ctx context.Context, params *CreateBillParams) (*Cr
 		// Three settings are needed to make a duplicate create a 409, and all
 		// three are easy to miss.
 		//
-		// ReusePolicy governs a *closed* bill with this id: REJECT_DUPLICATE
-		// means a month that has already been charged can never be reopened.
-		// ConflictPolicy governs a *running* bill with this id.
+		// ConflictPolicy governs a *running* bill with this id: FAIL is what
+		// makes a create for a month that is still open a 409 instead of a
+		// second handle on the run already serving it.
 		//
-		// Neither is enough on its own, because ExecuteWorkflow defaults to
-		// *not* reporting the collision: without the third setting it returns a
-		// handle to the existing run and the call looks like a success, so a
+		// ReusePolicy governs a bill with this id that has *closed*.
+		// ALLOW_DUPLICATE_FAILED_ONLY refuses reuse after a run that completed —
+		// which is how every bill closes, the invoice being the workflow's
+		// return value — and permits it after one that failed, timed out or was
+		// terminated. Those runs produced no invoice, and the id is derived from
+		// customer, currency and month, so there is no second address to retry
+		// at: under REJECT_DUPLICATE an operator terminating a bill wedged on a
+		// database outage would burn that customer-month for good. The stricter
+		// policy protects nothing the completed case does not already cover, and
+		// spends the only recovery route there is to do it.
+		//
+		// Neither policy is enough on its own, because ExecuteWorkflow defaults
+		// to *not* reporting the collision: without the third setting it returns
+		// a handle to the existing run and the call looks like a success, so a
 		// repeated create would answer 201 and the caller would never learn the
 		// bill was already open.
-		WorkflowIDReusePolicy:                    enums.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
+		WorkflowIDReusePolicy:                    enums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY,
 		WorkflowIDConflictPolicy:                 enums.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
 		WorkflowExecutionErrorWhenAlreadyStarted: true,
 	}
