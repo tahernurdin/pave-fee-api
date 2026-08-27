@@ -609,6 +609,29 @@ under limitations and letting the endpoint honestly return 201. That is the road
 closed bill" an invariant enforced by Temporal, it lets the invoice be the workflow's return value,
 and closed workflows can still be queried by replay, so nothing is lost.
 
+**A closed month is closed for good — a fee arriving after close waits for the next bill.** Close a
+bill on the 15th and that customer-and-currency pair is done for the month: a late
+`POST /bills/:id/items` is a 409 because the workflow has completed, and a second `POST /bills` is a
+409 because the period is derived from the clock, so the new bill's id names the same month the
+closed one does and `REJECT_DUPLICATE` refuses it. That is the invoice model taken seriously: an
+issued invoice is immutable, and a charged period quietly reopening is precisely what the reuse
+policy exists to prevent. A fee that genuinely lands in the gap belongs on the next period's bill,
+which is where the next create will put it.
+
+If production ever needed a same-month bill after an early close, the change is a sequence segment
+in the id — `bill::cust_42::USD::2026-08::2`, a supplementary invoice for the same period. This
+weakens the duplicate check, deliberately: `::2` is a new workflow id, so Temporal no longer
+refuses a second bill for the month. The rule create has to enforce instead is: a new sequence may
+open only when the previous one is closed. Latest sequence still running → 409, exactly as today;
+closed → start the next. Races stay safe because Temporal still arbitrates the id: if two creates
+try `::2` at once, only one starts, and the other now finds an open bill and answers 409. The
+tempting alternative, flipping the reuse policy to
+`ALLOW_DUPLICATE` so the same id can run again, quietly corrupts the projection: its primary key
+*is* the workflow id, so the second bill's close would overwrite the first bill's sealed invoice —
+an invoice that has already been charged — and reads by id would resolve to the newest run, leaving
+the first invoice unreachable through the API. Making that safe means keying the projection by run
+id, at which point the run id is just a worse spelling of the sequence number.
+
 **One currency per bill**, the Stripe-invoice model. A bill is created as USD or GEL and rejects items
 in the other. The alternative — a bill holding a per-currency balance, the Wise model — means "the
 total" is a vector rather than a number, and the challenge asks to "indicate total amount being
@@ -845,6 +868,11 @@ Encore and run under plain `go test` too.
   the history — but the HTTP response was optimistic. Closing this properly needs Temporal's Update
   API, where the workflow itself accepts or rejects in one atomic call.
 - **`GET` after `POST /items` may not show the item yet.** That is what 202 is telling you.
+- **Closing early makes the rest of the month unbillable for that customer and currency.** Adds are
+  409 because the workflow has completed, and a fresh create is 409 because the derived period names
+  the same month. Deliberate rather than accidental — see [Design decisions](#design-decisions) on a
+  closed month being closed for good — but a caller closing mid-month should know the next fee waits
+  for next month's bill.
 - **A listing lags a brand-new bill.** The row is written by an activity, so a bill created
   milliseconds ago may not be in the next listing. `GET /bills/:id` is immediate either way, because
   an open bill is read from the workflow itself.
