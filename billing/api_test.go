@@ -491,6 +491,65 @@ func TestCloseBillIsIdempotentOnAnAlreadyClosedBill(t *testing.T) {
 	}
 }
 
+// The dance above works only while the history is still there. Once retention
+// has taken it, there is no execution to signal and none to describe, and the
+// endpoint has to answer from the sealed invoice instead — the same copy GetBill
+// serves, so the two cannot come to disagree about one closed bill.
+//
+// The fake has no methods wired, so any call into Temporal fails the test at the
+// call site: this asserts the answer came from the projection and nowhere else.
+func TestCloseBillAnswersAPurgedBillFromTheProjection(t *testing.T) {
+	t.Parallel()
+
+	const billID = "bill::cust_purged::USD::2026-08"
+
+	periodStart := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	closedAt := time.Date(2026, 8, 26, 2, 27, 0, 0, time.UTC)
+
+	sealed := openBill()
+	sealed.BillID = billID
+	sealed.CustomerID = "cust_purged"
+	sealed.Status = workflow.StatusClosed
+	sealed.CloseReason = workflow.CloseReasonManual
+	sealed.PeriodStart = periodStart
+	sealed.PeriodEnd = periodStart.AddDate(0, 1, 0)
+	sealed.OpenedAt = periodStart
+	sealed.ClosedAt = &closedAt
+	sealed.Total = money.Money{Amount: 2150, Currency: money.USD}
+
+	charge := workflow.ChargeResult{Status: workflow.ChargeSucceeded, Reference: "ch_sealed"}
+	if err := store.Upsert(context.Background(), sealed, &charge); err != nil {
+		t.Fatalf("seed the projection: %v", err)
+	}
+
+	svc := serviceWith(t, &fakeTemporal{})
+
+	resp, err := svc.CloseBill(context.Background(), billID)
+	if err != nil {
+		t.Fatalf("CloseBill: %v", err)
+	}
+
+	if got := resp.Invoice.Bill.Total.MinorUnits; got != 2150 {
+		t.Errorf("total = %d, want the sealed invoice's 2150", got)
+	}
+	if got := resp.Invoice.Bill.Status; got != string(workflow.StatusClosed) {
+		t.Errorf("status = %q, want closed", got)
+	}
+	if got := resp.Invoice.Charge.Reference; got != "ch_sealed" {
+		t.Errorf("charge reference = %q, want the sealed ch_sealed", got)
+	}
+
+	// The promise this exists to keep: both endpoints, one answer.
+	gotBill, err := svc.GetBill(context.Background(), billID)
+	if err != nil {
+		t.Fatalf("GetBill: %v", err)
+	}
+	if gotBill.Bill.Total.MinorUnits != resp.Invoice.Bill.Total.MinorUnits {
+		t.Errorf("GetBill total = %d, CloseBill total = %d, want the same closed bill",
+			gotBill.Bill.Total.MinorUnits, resp.Invoice.Bill.Total.MinorUnits)
+	}
+}
+
 // The other half of the same dance. Describe also failing with NotFound means
 // the bill genuinely does not exist, which is a 404 rather than a successful
 // idempotent close.

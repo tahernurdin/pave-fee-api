@@ -220,12 +220,30 @@ func (s *Service) AddLineItem(ctx context.Context, id string, params *AddLineIte
 //
 // It is idempotent. Closing a bill that is already closed is the same request
 // arriving twice, not an error, and returns the invoice that was produced the
-// first time.
+// first time — for as long as the invoice exists, not for as long as Temporal
+// keeps the history.
 //
 //encore:api public method=POST path=/bills/:id/close
 func (s *Service) CloseBill(ctx context.Context, id string) (*CloseBillResponse, error) {
 	if _, _, _, err := ParseBillID(id); err != nil {
 		return nil, err
+	}
+
+	// The projection first, exactly as GetBill does it and for the same reason.
+	// Without this the idempotency promised above would outlive only the
+	// retention window: once the history is purged there is no execution left to
+	// signal and none to describe, so a second close would answer 404 for a bill
+	// GetBill is still returning happily. Two endpoints, two answers about one
+	// closed bill.
+	//
+	// An open bill has a row here too, but no invoice on it, so it finds nothing
+	// and falls through to the close below. Finding one means the bill is sealed
+	// and its charge already settled — the workflow writes the invoice before it
+	// completes — so there is nothing left to do but repeat the answer.
+	if invoice, found, err := storedInvoice(ctx, id); err != nil {
+		return nil, err
+	} else if found {
+		return &CloseBillResponse{Invoice: invoice}, nil
 	}
 
 	err := s.client.SignalWorkflow(ctx, id, "", workflow.CloseBillSignal,
