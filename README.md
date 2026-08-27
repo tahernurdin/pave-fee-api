@@ -208,8 +208,7 @@ Errors use Encore's [`errs`](https://encore.dev/docs/go/primitives/api-errors) p
 
 | Situation | Code | HTTP |
 |---|---|---|
-| Bill already exists for that customer, currency and period | `already_exists` | 409 |
-| Bill for that period is already closed, and a billed period does not reopen | `already_exists` | 409 |
+| Bill already exists for that customer, currency and period — open, or closed and not reopening | `already_exists` | 409 |
 | Closing a bill, or adding to one, whose period has ended — read it with `GET /bills/:id` | `aborted` | 409 |
 | Line item on a closed bill | `aborted` | 409 |
 | Line item id already on the bill, sent by a route that bypasses the replay below | `already_exists` | 409 |
