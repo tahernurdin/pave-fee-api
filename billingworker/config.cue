@@ -12,7 +12,7 @@ TemporalHostPort: [
 	// `temporal server start-dev` listens here by default.
 	if #Meta.Environment.Cloud == "local" {"localhost:7233"},
 
-	// TODO: point this at your Temporal Cloud or self-hosted cluster.
+	// Placeholder: replace with your Temporal Cloud or self-hosted cluster.
 	"temporal.internal:7233",
 ][0]
 
