@@ -54,6 +54,7 @@ type fakeTemporal struct {
 	queryWorkflow   func(context.Context, string, string, string, ...any) (converter.EncodedValue, error)
 	describe        func(context.Context, string, string) (*workflowservice.DescribeWorkflowExecutionResponse, error)
 	describeQueue   func(context.Context, string, enums.TaskQueueType) (*workflowservice.DescribeTaskQueueResponse, error)
+	describeNS      func(context.Context, string) (*workflowservice.DescribeNamespaceResponse, error)
 }
 
 // updateResult is the fake's stand-in for an update outcome: a handle whose Get
@@ -158,6 +159,14 @@ func (f *fakeTemporal) DescribeTaskQueue(ctx context.Context, taskqueue string, 
 		f.t.Fatal("unexpected call to DescribeTaskQueue")
 	}
 	return f.describeQueue(ctx, taskqueue, taskqueueType)
+}
+
+func (f *fakeTemporal) DescribeNamespace(ctx context.Context, namespace string) (*workflowservice.DescribeNamespaceResponse, error) {
+	if f.describeNS == nil {
+		f.t.Helper()
+		f.t.Fatal("unexpected call to DescribeNamespace")
+	}
+	return f.describeNS(ctx, namespace)
 }
 
 func (f *fakeTemporal) Close() {}

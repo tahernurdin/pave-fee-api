@@ -2,6 +2,8 @@ package billing
 
 import (
 	"context"
+	"fmt"
+	"time"
 
 	"go.temporal.io/api/enums/v1"
 
@@ -63,4 +65,58 @@ func (s *Service) WorkerHealth(ctx context.Context) (*WorkerHealthResponse, erro
 		Namespace: cfg.TemporalNamespace(),
 		Pollers:   pollers,
 	}, nil
+}
+
+const (
+	// retentionFloor is the shortest namespace retention the create path can be
+	// trusted under.
+	//
+	// A create can only address the month in progress, so the execution record
+	// its duplicate check consults is at most 31 days old — the length of the
+	// longest month, for a bill opened in its first instant. A day of margin on
+	// top of that is the floor; 90 days is the assumption everywhere else here.
+	retentionFloor = 32 * 24 * time.Hour
+
+	// retentionCheckTimeout bounds the startup check. It runs before the service
+	// is ready to serve, so it must not be able to hang initialisation on a
+	// frontend that accepts the connection and then stops answering.
+	retentionCheckTimeout = 5 * time.Second
+)
+
+// checkRetention reports whether the namespace keeps a completed workflow's
+// execution record for longer than a billing period.
+//
+// This is the one invariant in the design that Temporal enforces on our behalf
+// but that a namespace setting can silently withdraw. "One bill per customer per
+// currency per period" holds because a create is refused when an execution
+// already exists under that id — and that record lives on the namespace's
+// retention clock. Retain for less than a month and a bill closed early can have
+// its record purged while its month is still running, after which a second
+// POST /bills for that month is not a duplicate as far as the server can tell:
+// it starts a fresh run under the id of a bill that has already been charged.
+// The store's write-once guard stops the second run destroying the first
+// invoice, but nothing stops the second charge.
+//
+// It returns an error rather than logging one so the caller decides how loud to
+// be — the same shortfall is a misconfiguration in a cloud environment and an
+// unavoidable property of the dev server locally.
+func checkRetention(ctx context.Context, c temporalClient, namespace string) error {
+	resp, err := c.DescribeNamespace(ctx, namespace)
+	if err != nil {
+		return fmt.Errorf("could not describe namespace %q to read its retention period: %w", namespace, err)
+	}
+
+	// Distinguished from a short retention on purpose: a namespace that reports
+	// no TTL at all has told us nothing, and reporting that as "too short" would
+	// send whoever reads the log to change a setting that may be correct.
+	ttl := resp.GetConfig().GetWorkflowExecutionRetentionTtl()
+	if ttl == nil {
+		return fmt.Errorf("namespace %q reported no workflow execution retention period", namespace)
+	}
+
+	if retention := ttl.AsDuration(); retention < retentionFloor {
+		return fmt.Errorf("namespace %q retains workflow executions for %s, short of the %s a billing period needs",
+			namespace, retention, retentionFloor)
+	}
+	return nil
 }

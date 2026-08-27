@@ -30,6 +30,7 @@ import (
 	"encore.app/temporalconn"
 	"encore.app/workflow"
 	"encore.dev"
+	"encore.dev/rlog"
 )
 
 var (
@@ -44,7 +45,7 @@ var (
 )
 
 // temporalClient is the slice of Temporal's client surface this service uses —
-// eight methods out of several dozen.
+// nine methods out of several dozen.
 //
 // Naming it is what makes the endpoints testable. The branches with the most
 // error-mapping logic are exactly the ones a real server will not produce on
@@ -53,9 +54,10 @@ var (
 // bill that has just gone. A fake reaches them in a unit test; integration
 // testing reaches them by luck.
 //
-// client.Client satisfies it — asserted below, so a drift in the SDK's
+// temporalconn.Client satisfies it — asserted below, so a drift in the SDK's
 // signatures is a compile error rather than a surprise — and nothing changes at
-// runtime.
+// runtime. It is the SDK's own client with DescribeNamespace narrowed to a
+// context and a name; every other method here is the SDK's, promoted unchanged.
 type temporalClient interface {
 	ExecuteWorkflow(ctx context.Context, options client.StartWorkflowOptions, workflow any, args ...any) (client.WorkflowRun, error)
 	GetWorkflow(ctx context.Context, workflowID, runID string) client.WorkflowRun
@@ -64,10 +66,11 @@ type temporalClient interface {
 	QueryWorkflow(ctx context.Context, workflowID, runID, queryType string, args ...any) (converter.EncodedValue, error)
 	DescribeWorkflowExecution(ctx context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error)
 	DescribeTaskQueue(ctx context.Context, taskqueue string, taskqueueType enums.TaskQueueType) (*workflowservice.DescribeTaskQueueResponse, error)
+	DescribeNamespace(ctx context.Context, namespace string) (*workflowservice.DescribeNamespaceResponse, error)
 	Close()
 }
 
-var _ temporalClient = (client.Client)(nil)
+var _ temporalClient = (*temporalconn.Client)(nil)
 
 // Service owns the Temporal client the endpoints issue their calls through.
 // Encore constructs it once via initService and hands it to every endpoint,
@@ -79,10 +82,40 @@ type Service struct {
 }
 
 func initService() (*Service, error) {
-	c, err := temporalconn.Dial(cfg.TemporalHostPort(), cfg.TemporalNamespace())
+	dialled, err := temporalconn.Dial(cfg.TemporalHostPort(), cfg.TemporalNamespace())
 	if err != nil {
 		return nil, err
 	}
+	c := &temporalconn.Client{Client: dialled}
+
+	// One bill per customer per currency per month is enforced by the Temporal
+	// server, and the record it enforces it against is on the namespace's
+	// retention clock — a setting this app reads but does not own. Assert it
+	// here rather than leaving it to a deployment checklist nobody can grep.
+	//
+	// It logs rather than refusing to start. Short retention breaks one path in
+	// one circumstance — a bill closed early, then re-created after its record
+	// is purged — while refusing to boot would take down every path; and locally
+	// it is short by definition, so a fatal check would mean the app could not be
+	// run against `temporal server start-dev` at all. Locally that makes this a
+	// warning about the hazard rather than a report of a misconfiguration.
+	ctx, cancel := context.WithTimeout(context.Background(), retentionCheckTimeout)
+	defer cancel()
+
+	if err := checkRetention(ctx, c, cfg.TemporalNamespace()); err != nil {
+		if encore.Meta().Environment.Cloud == encore.CloudLocal {
+			rlog.Warn("temporal retention does not outlive a billing period — expected against the dev server, "+
+				"which retains for 24 hours: a bill closed early can be purged before its month ends, and "+
+				"re-running that month under the same customer_id then opens and charges a second bill",
+				"err", err, "namespace", cfg.TemporalNamespace(), "required", retentionFloor.String())
+		} else {
+			rlog.Error("temporal retention cannot be trusted to outlive a billing period: a bill closed early "+
+				"can have its execution record purged before its month ends, after which POST /bills for that "+
+				"month starts a second run under an id that has already been charged",
+				"err", err, "namespace", cfg.TemporalNamespace(), "required", retentionFloor.String())
+		}
+	}
+
 	return &Service{client: c}, nil
 }
 

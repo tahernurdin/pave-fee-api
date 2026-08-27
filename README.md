@@ -81,7 +81,7 @@ goes away.
                   │  api.go        endpoints, HTTP ⇄ Temporal│
                   │  validate.go   all the rules (pure)      │
                   │  store.go      the database, migrations  │
-                  │  health.go     is anything executing?    │
+                  │  health.go     worker + retention checks │
                   │  billing.go    client, graceful shutdown │
                   └───────┬──────────────────────────▲───────┘
                           │ update / signal / query  │ workflow result
@@ -452,7 +452,9 @@ Encore and run under plain `go test` too.
   error-to-HTTP-code table. The write paths are pinned as *not* reading the projection: a sealed row
   is seeded under the id being created or closed, and the endpoint has to reach Temporal anyway. A
   month whose run died unsealed starting again under the same id is pinned too, along with the period
-  bound that refuses a close aimed at a month already over.
+  bound that refuses a close aimed at a month already over. The startup retention check is pinned to
+  tell three cases apart: a namespace that retains for a day, one that retains for ninety, and one
+  that reports no retention at all — the last is unread, not short, and must not be reported as zero.
 - **`billstore`** — against real Postgres, one `et.NewTestDatabase()` per test: the `ON CONFLICT`
   guard that stops a late opening write from reverting a closed bill, the write-once guard that
   refuses a second invoice under an id that already has one while still letting an at-least-once
@@ -490,7 +492,9 @@ The sharpest ones; the full list with reasoning is in
   the month in progress, so the execution record its duplicate check consults is at most a month old —
   but with retention shorter than that (24 hours on the dev server) a bill closed early can be purged
   before the month ends and the month re-created. **Retention must exceed 31 days**; 90 is assumed.
-  Nothing in the code checks it.
+  The service checks on boot — `DescribeNamespace`, logged as an error under 32 days and as a warning
+  locally, where the dev server makes it unavoidable — but it logs and starts anyway, and a retention
+  lowered afterwards is never noticed.
 - **A workflow terminated from outside stays `open` in the projection**, and the projection is never
   reconciled. That month can be created again — a run that died unsealed billed nothing — and the new
   run upserts the stale row. A terminate landing in the moment between the invoice being written and

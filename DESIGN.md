@@ -364,8 +364,13 @@ still there when a duplicate create could arrive. It always is: a create can onl
 month in progress**, because the period comes from `time.Now()` and never from the request, so the
 record being consulted is at most a month old. A retention window that outlives a billing period is
 therefore the whole of the requirement, and 90 days against a 31-day period is the assumption this
-design makes. It is the one infrastructure setting the correctness of the create path rests on, and
-it belongs in a deployment checklist rather than in a comment.
+design makes. It is the one infrastructure setting the correctness of the create path rests on, so
+the service asserts it rather than assuming it: `initService` calls `DescribeNamespace` once at
+startup and logs an error when retention is under 32 days — one day of margin on the longest month.
+It logs rather than refuses to boot, because the setting is wrong for one path in one circumstance
+while a fatal check would be wrong for every path, and because locally it is short by definition:
+the dev server retains for 24 hours, so the same check doubles as the warning that re-running a month
+under the same `customer_id` can open and charge a second bill.
 
 `CloseBill` gets the same bound the same way, but it has to be given one: its id arrives in the URL,
 so without help it can name any month that ever existed. `EnsureCurrentPeriod` supplies it — a close
@@ -788,8 +793,10 @@ the `SET` list each fail these tests by name.
   then starts a fresh run under the id of a bill that has already been charged. The store's
   write-once guard stops it destroying the first invoice, and turns it into a stuck bill rather than a
   silent one, but it does not stop the second charge. **Retention must exceed 31 days**; 90 is the
-  assumption here. A deployment checklist is the right place for that, and a startup assertion against
-  `DescribeNamespace` would be better still.
+  assumption here. `billing.checkRetention` asserts it against `DescribeNamespace` at startup, so a
+  namespace that cannot support the guarantee says so on boot instead of on the day it matters — but
+  the assertion is a log line, not a refusal to start, and nothing reconciles a namespace whose
+  retention is lowered while the service is running.
 - **`POST /bills/:id/close` cannot close a bill whose month has passed.** It answers 409 rather than
   repeating the invoice, which is the price of bounding its id space so it needs no projection read.
   For a bill closed by the period-end timer this costs nothing — there was never anything to do — but
