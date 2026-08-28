@@ -15,18 +15,13 @@ import (
 // two of its properties are deliberate and would carry over unchanged:
 //
 //   - It is idempotent. The reference is derived from the bill ID rather than
-//     from a clock or a random source, so a second execution (which
-//     at-least-once activity semantics permit after a worker crash) produces
-//     the same receipt instead of charging the customer twice. A real
-//     implementation would pass the bill ID as the processor's idempotency key,
-//     which is the same idea.
-//   - A malformed request fails non-retryably. Retrying a request the processor
-//     is never going to accept only burns the retry budget and delays the
-//     failure the operator needs to see.
-//
-// Activities, unlike workflows, may do whatever they like — network calls,
-// wall-clock reads, randomness — because Temporal records their result rather
-// than replaying their execution.
+//     from a clock or a random source, so the second execution at-least-once
+//     semantics permit produces the same receipt instead of charging twice. A
+//     real implementation would pass the bill ID as the processor's idempotency
+//     key, which is the same idea.
+//   - A malformed request fails non-retryably. Retrying something the processor
+//     will never accept only burns the budget and delays the failure an operator
+//     needs to see.
 func ChargeBill(ctx context.Context, req ChargeRequest) (*ChargeReceipt, error) {
 	logger := activity.GetLogger(ctx)
 

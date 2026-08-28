@@ -12,14 +12,10 @@ import (
 
 // store is this service's write access to the billing projection.
 //
-// The schema and its migrations stay with billing, which is the service that
-// owns them and does all the reading; this service reaches the same database by
-// name. The SQL itself lives in billstore, which both services share so that the
-// statement inserting a row and the statements selecting it cannot drift apart.
-//
-// Sharing the database rather than giving the worker its own is the point: the
-// projection is one table describing one set of bills, and a second copy would
-// be a second thing that could be wrong.
+// The schema and its migrations stay with billing, which owns them and does all
+// the reading; this service reaches the same database by name, and the SQL lives
+// in billstore so the insert and the selects cannot drift apart. One table for
+// one set of bills — a second copy would be a second thing that could be wrong.
 var store = billstore.New(sqldb.Named("billing"))
 
 // PersistBill upserts a bill into the projection.

@@ -32,24 +32,17 @@ type WorkerHealthResponse struct {
 // WorkerHealth reports whether anything is executing the bills this service
 // starts.
 //
-// This is the check the split made necessary. While the worker ran in this
-// process, the API and the worker reached Temporal through one client, so they
-// could not disagree about where they were reaching it. They are now two
-// services with two config.cue files, and if the namespace or the address in
-// those drift — the queue name cannot, being derived by workflow.TaskQueue —
-// or if billingworker simply fails to come up, nothing visible breaks:
-// CreateBill still returns 201, the workflow is still created, and every bill
-// sits at its first task forever. That is a silent failure, and this endpoint
-// is what makes it loud.
+// This is the check the service split made necessary. billing and billingworker
+// keep separate config.cue files, so their namespace or address can drift — the
+// queue name cannot, being derived by workflow.TaskQueue — and when they do, or
+// when billingworker fails to come up, nothing visible breaks: CreateBill still
+// returns 201 and every bill sits at its first task forever.
 //
-// It asks Temporal rather than asking billingworker, which is the distinction
-// that gives it its value. Calling the worker would only establish that the
-// worker is alive; asking the server who polls *this* service's queue in *this*
-// service's namespace establishes the thing that actually matters, and catches
-// a worker that is perfectly healthy on the wrong queue.
-//
-// An empty poller list is an error rather than a field on a 200, so a probe or
-// an alert can act on the status code without knowing the payload.
+// It asks Temporal rather than billingworker, which is where its value is: the
+// worker answering only proves the worker is alive, while asking the server who
+// polls *this* service's queue in *this* service's namespace catches one that is
+// perfectly healthy against the wrong queue. An empty poller list is an error
+// rather than a field on a 200, so a probe can act on the status code alone.
 //
 // Private: an operational signal, not part of the fees API.
 //
@@ -96,20 +89,18 @@ const (
 // checkRetention reports whether the namespace keeps a completed workflow's
 // execution record for longer than a billing period.
 //
-// This is the one invariant in the design that Temporal enforces on our behalf
-// but that a namespace setting can silently withdraw. "One bill per customer per
-// currency per period" holds because a create is refused when an execution
-// already exists under that id — and that record lives on the namespace's
-// retention clock. Retain for less than a month and a bill closed early can have
-// its record purged while its month is still running, after which a second
-// POST /bills for that month is not a duplicate as far as the server can tell:
-// it starts a fresh run under the id of a bill that has already been charged.
-// The store's write-once guard stops the second run destroying the first
-// invoice, but nothing stops the second charge.
+// This is the one invariant Temporal enforces on our behalf that a namespace
+// setting can silently withdraw. "One bill per customer per currency per period"
+// holds because a create is refused when an execution already exists under that
+// id, and that record lives on the retention clock. Retain for less than a month
+// and a bill closed early can be purged while its month is still running, after
+// which a second POST /bills is not a duplicate as far as the server can tell —
+// it starts a fresh run under an id that has already been charged. The store's
+// write-once guard saves the first invoice; nothing stops the second charge.
 //
 // It returns an error rather than logging one so the caller decides how loud to
-// be — the same shortfall is a misconfiguration in a cloud environment and an
-// unavoidable property of the dev server locally.
+// be: the same shortfall is a misconfiguration in the cloud and an unavoidable
+// property of the dev server locally.
 func checkRetention(ctx context.Context, c temporalClient, namespace string) error {
 	resp, err := c.DescribeNamespace(ctx, namespace)
 	if err != nil {

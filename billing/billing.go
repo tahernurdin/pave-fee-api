@@ -48,16 +48,15 @@ var (
 // nine methods out of several dozen.
 //
 // Naming it is what makes the endpoints testable. The branches with the most
-// error-mapping logic are exactly the ones a real server will not produce on
-// demand: a signal landing on a workflow that completed underneath us, a
-// workflow that terminated without ever yielding an invoice, a query against a
-// bill that has just gone. A fake reaches them in a unit test; integration
-// testing reaches them by luck.
+// error-mapping logic are the ones a real server will not produce on demand: a
+// signal landing on a workflow that completed underneath us, a workflow that
+// terminated without yielding an invoice, a query against a bill that has just
+// gone. A fake reaches them in a unit test; integration testing reaches them by
+// luck.
 //
-// temporalconn.Client satisfies it — asserted below, so a drift in the SDK's
-// signatures is a compile error rather than a surprise — and nothing changes at
-// runtime. It is the SDK's own client with DescribeNamespace narrowed to a
-// context and a name; every other method here is the SDK's, promoted unchanged.
+// temporalconn.Client satisfies it — asserted below, so drift in the SDK's
+// signatures is a compile error — and nothing changes at runtime: it is the
+// SDK's own client with DescribeNamespace narrowed to a context and a name.
 type temporalClient interface {
 	ExecuteWorkflow(ctx context.Context, options client.StartWorkflowOptions, workflow any, args ...any) (client.WorkflowRun, error)
 	GetWorkflow(ctx context.Context, workflowID, runID string) client.WorkflowRun
@@ -89,16 +88,11 @@ func initService() (*Service, error) {
 	c := &temporalconn.Client{Client: dialled}
 
 	// One bill per customer per currency per month is enforced by the Temporal
-	// server, and the record it enforces it against is on the namespace's
-	// retention clock — a setting this app reads but does not own. Assert it
-	// here rather than leaving it to a deployment checklist nobody can grep.
-	//
-	// It logs rather than refusing to start. Short retention breaks one path in
-	// one circumstance — a bill closed early, then re-created after its record
-	// is purged — while refusing to boot would take down every path; and locally
-	// it is short by definition, so a fatal check would mean the app could not be
-	// run against `temporal server start-dev` at all. Locally that makes this a
-	// warning about the hazard rather than a report of a misconfiguration.
+	// server against a record on the namespace's retention clock — a setting this
+	// app reads but does not own — so assert it here rather than leaving it to a
+	// deployment checklist nobody can grep. It logs rather than refusing to boot:
+	// short retention breaks one path in one circumstance, and locally it is
+	// short by definition.
 	ctx, cancel := context.WithTimeout(context.Background(), retentionCheckTimeout)
 	defer cancel()
 

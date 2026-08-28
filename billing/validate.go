@@ -125,25 +125,16 @@ func ParseBillID(billID string) (customerID string, currency money.Currency, per
 // progress. period is the YYYY-MM half of the bill id, as ParseBillID returns
 // it, so this costs a string compare and no I/O at all.
 //
-// It is what bounds the write paths that take their id from the URL — CloseBill
-// and AddLineItem — to the id space CreateBill has for free. A create derives
-// its period from the clock and so can only ever address the current month; the
-// other two are handed an id and, without this, can name any month that ever
-// existed. That difference is the whole reason those endpoints needed different
-// reasoning about a bill Temporal has forgotten: with all three pinned to the
-// month in progress, every bill any of them can address is at most a month old
-// and therefore still inside the retention window. It is also what makes their
-// answers stable — an unbounded endpoint answers a bill Temporal remembers and
-// a bill it has purged differently, which turns one unchanging request into two
-// answers depending on when it is sent.
+// It bounds the write paths that take their id from the URL — CloseBill and
+// AddLineItem — to the id space CreateBill has for free, since a create derives
+// its period from the clock while those two are handed an id that could name any
+// month that ever existed. With all three pinned to the month in progress, every
+// bill they address is at most a month old and so still inside Temporal's
+// retention window, and their answers cannot drift as retention lapses.
 //
-// The refusals differ because the two mistakes differ. A period that has ended
-// is a conflict with the bill's state — the period-end timer has already closed
-// it, or is closing it now — so it is 409, and the message points at the
-// endpoint that does have the bill, which is the same place for a refused close
-// and a refused add. A period that has not started is a malformed request: no
-// such bill can exist yet, because the period is taken from the clock at create
-// time and never from the caller.
+// The refusals differ because the mistakes do. A period that has ended conflicts
+// with the bill's state, so it is 409 pointing at the endpoint that does have the
+// bill; one that has not started is malformed, since no such bill can exist yet.
 //
 // Months compare as strings because periodLayout is zero-padded, which is the
 // same property the projection's period filters rely on.
@@ -216,13 +207,9 @@ func ResolvePeriod(now time.Time, maxDuration time.Duration) (start, end time.Ti
 // caller gets the trimmed customer id, the typed currency and the resolved
 // period back, so there is no second pass that could disagree with this one.
 //
-// The period is derived from now and the configured cap, never taken from the
-// request. A bill covers the calendar month it is created in, which is what
-// lets its month serve as part of the bill id.
-//
-// It is a free function, and deliberately not a method: the service struct
-// dials Temporal when Encore initialises it, so keeping validation off it is
-// what lets these rules be unit tested without a running Temporal server.
+// It is a free function, and deliberately not a method: the service struct dials
+// Temporal when Encore initialises it, so keeping validation off it is what lets
+// these rules be unit tested without a running Temporal server.
 func ParseCreateBill(params *CreateBillParams, now time.Time, maxPeriod time.Duration) (workflow.BillInput, error) {
 	if params == nil {
 		return workflow.BillInput{}, errs.B().Code(errs.InvalidArgument).Msg("missing request body").Err()
@@ -293,13 +280,11 @@ func parseLineItemFields(params *AddLineItemParams) (lineItemFields, error) {
 			Msg("amount_minor_units must not be zero").Err()
 	}
 
-	// The idempotency key is required, not optional. Delivery to the workflow is
-	// at-least-once and a client that times out cannot tell a lost request from
-	// a lost response, so a retry is ordinary rather than exceptional — and a key
-	// the server invents per call is a different key each time, which turns that
-	// retry into a second fee on the customer's bill. Every other invariant in
-	// this API is enforced rather than documented; this one was the exception,
-	// and it was the one that costs money.
+	// The idempotency key is required, not optional. Delivery is at-least-once
+	// and a client that times out cannot tell a lost request from a lost
+	// response, so a retry is ordinary rather than exceptional — and a key the
+	// server invents per call is a different key each time, which turns that
+	// retry into a second fee on the customer's bill.
 	id := strings.TrimSpace(params.ID)
 	switch {
 	case id == "":
@@ -335,9 +320,8 @@ func (p *AddLineItemParams) Validate() error {
 // parseLineItemFields plus the one thing that needs context the request does not
 // carry: the bill's currency.
 //
-// It takes no fallback id. The idempotency key is the client's to choose and
-// required of it, so there is nothing left for this layer to invent — which also
-// leaves the function pure, and its output predictable in tests.
+// It takes no fallback id — the idempotency key is the client's to choose and
+// required of it — which leaves the function pure and its output predictable.
 func ParseLineItem(params *AddLineItemParams, billCurrency money.Currency) (workflow.AddLineItemRequest, error) {
 	fields, err := parseLineItemFields(params)
 	if err != nil {

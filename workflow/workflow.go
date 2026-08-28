@@ -89,9 +89,8 @@ func persist(ctx workflow.Context, opts workflow.ActivityOptions, state *BillSta
 //
 // Completing on close is what gives requirement 4 — rejecting line items on a
 // closed bill — almost for free: an update or signal aimed at a completed
-// workflow fails at the Temporal server, so a late add can never be silently
-// swallowed. Between the seal and that completion the workflow answers for
-// itself, which is what the update validator is for.
+// workflow fails at the Temporal server. Between the seal and that completion
+// the workflow answers for itself, which is what the update validator is for.
 func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 	logger := workflow.GetLogger(ctx)
 
@@ -118,16 +117,13 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 	// Delivery is at-least-once on both transports, so the same add can arrive
 	// more than once and has to collapse to one item.
 	//
-	// It is the backstop rather than the first line of defence. The service
-	// sends an item's key as the update's id, so an ordinary retry is recognised
-	// by the Temporal server and never reaches this workflow at all. What does
-	// reach it is an add that crossed transports — signalled once and updated
-	// again, or resent under a different update id — and that is what this map
-	// catches.
+	// It is the backstop, not the first line of defence: an item's key is the
+	// update's id, so an ordinary retry is answered by the Temporal server and
+	// never arrives here. What does is an add that crossed transports, or one
+	// resent under a different update id.
 	//
-	// An index rather than a bare marker, because the refusal names the amount
-	// already accrued — and an index rather than a copy of that item, because
-	// the bill is already holding it.
+	// An index rather than a marker, because the refusal names the amount already
+	// accrued — and an index rather than a copy, because the bill holds the item.
 	seen := make(map[string]int)
 
 	// The query handler is registered before anything that can block, so the
@@ -150,8 +146,8 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 		workflow.UpdateHandlerOptions{
 			// The validator is what a signal never had: a place to refuse an add
 			// before it reaches history, with the reason going back to whoever
-			// sent it. A rejection here is not recorded at all, so a client
-			// hammering a closed bill cannot grow the history.
+			// sent it. A rejection is not recorded at all, so a client hammering
+			// a closed bill cannot grow the history.
 			Validator: func(_ workflow.Context, req AddLineItemRequest) error {
 				return validateLineItem(state, seen, req)
 			},
@@ -276,23 +272,20 @@ func BillWorkflow(ctx workflow.Context, in BillInput) (*Invoice, error) {
 //
 // It is separate from applyLineItem because an update validator is required not
 // to touch workflow state — no assignment, no activities, no side effects — and
-// because both transports call it, which is what stops a rule from being
-// enforced on one path and not the other.
+// because both transports call it, so a rule cannot end up enforced on one path
+// and not the other.
 //
-// Every rule is re-checked here even though the API layer validates first: an
-// add can be sent straight to Temporal with the CLI, bypassing the API entirely,
-// and the workflow is the thing that owns the invariants. That includes the
-// size and shape bounds, which the API used to hold alone — they exist to keep
-// a bill's history from growing without limit, and history is this package's
-// problem, not the endpoint's.
+// Every rule is re-checked here even though the API validates first: an add can
+// be sent straight to Temporal with the CLI, and the workflow owns the
+// invariants. That includes the size bounds, which protect a history that is
+// append-only and finite — this package's problem, not the endpoint's.
 //
-// It does not normalise. The API trims and lower-cases on the way in; this
-// refuses what is unusable and stores the rest as sent, because a validator
-// that rewrote its input would be one more place the two paths could disagree.
+// It does not normalise. The API trims on the way in; this refuses what is
+// unusable and stores the rest as sent, because a validator that rewrote its
+// input would be one more place the two paths could disagree.
 //
-// The errors are ApplicationErrors with a type rather than plain ones, because
-// on the update path they travel back to the caller and the service turns that
-// type into an HTTP status.
+// The errors carry an ApplicationError type because on the update path they
+// travel back to the caller, and the service turns that type into a status.
 func validateLineItem(state *BillState, seen map[string]int, req AddLineItemRequest) error {
 	switch {
 	case state.Status != StatusOpen:
@@ -328,13 +321,10 @@ func validateLineItem(state *BillState, seen map[string]int, req AddLineItemRequ
 			"amount must not be zero", ErrTypeInvalidItem)
 	}
 
-	// A key already on the bill is refused. This is not what an API retry meets
-	// — there the item id is the update id and the Temporal server replays the
-	// first result — so what lands here is an add that took a route the server
-	// cannot dedupe: signalled in and then updated, or resent under a fresh
-	// update id. Two different requests genuinely claiming one key, in other
-	// words, and the honest answer is to say which key rather than to accrue a
-	// second fee or to hand back figures the caller did not send.
+	// A key already on the bill is refused. An API retry never lands here — the
+	// item id is the update id, so the server replays the first result — which
+	// leaves adds that took a route the server cannot dedupe: two requests
+	// genuinely claiming one key, where the honest answer is to say which.
 	//
 	// The message names the accrued amount, because that is what a caller needs
 	// to know and Encore's error metadata does not reach it.
@@ -443,12 +433,11 @@ func collect(ctx workflow.Context, state *BillState) ChargeResult {
 	logger := workflow.GetLogger(ctx)
 
 	// Nothing goes to the payment processor unless there is money to take. Zero
-	// is the empty bill. Negative is a bill whose credits came to more than its
-	// fees, and passing that total on would ask the processor to move the money
-	// the other way — a refund arrived at by arithmetic, which is not a thing
-	// this workflow should be able to do. The credit is left on the sealed
-	// invoice as a negative total for a human to settle: carrying it forward or
-	// refunding it are business decisions, and neither is collection.
+	// is the empty bill; negative is a bill whose credits came to more than its
+	// fees, and passing that on would ask the processor to move the money the
+	// other way — a refund arrived at by arithmetic. The credit stays on the
+	// sealed invoice for a human to settle, because carrying it forward or
+	// refunding it are business decisions and neither is collection.
 	switch {
 	case state.Total.Amount < 0:
 		logger.Warn("skipped charge: bill is in credit and needs settling by hand",

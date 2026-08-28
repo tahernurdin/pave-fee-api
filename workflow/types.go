@@ -24,13 +24,11 @@ const (
 	// AddLineItemUpdate carries the same AddLineItemRequest as an update rather
 	// than a signal, and returns the LineItem that was accrued.
 	//
-	// The difference that matters is that an update can refuse. Its validator
-	// runs before anything is written to history, so a closed bill or a currency
-	// mismatch reaches the caller as an error instead of a log line nobody
-	// reads. A signal is acknowledged by the server before the workflow has
-	// looked at it, and by then there is no one left to answer.
+	// The difference that matters is that an update can refuse: its validator
+	// runs before anything reaches history, so a closed bill or a currency
+	// mismatch comes back to the caller instead of a log line nobody reads.
 	//
-	// It shares the signal's name deliberately: signal and update names are
+	// It shares the signal's name deliberately — signal and update names are
 	// separate namespaces at the Temporal server, and this is one operation with
 	// two transports rather than two operations.
 	AddLineItemUpdate = AddLineItemSignal
@@ -45,22 +43,18 @@ const (
 //
 // These are the ApplicationError types the update validator returns, and the
 // billing service maps them onto HTTP status codes — which makes them part of
-// the API's contract rather than log strings, and is why they are exported and
-// named here rather than spelled inline at the point of failure.
-//
-// The rules themselves stay in this package, in the workflow that owns the
-// invariants. The service translates the answer; it does not reach its own.
+// the API's contract rather than log strings, and is why they are named here
+// rather than spelled inline at the point of failure. The rules themselves stay
+// in this package: the service translates the answer, it does not reach its own.
 const (
 	// ErrTypeClosedBill means the bill was no longer open. Requirement 4.
 	ErrTypeClosedBill = "ClosedBill"
 	// ErrTypeCurrencyMismatch means the item's currency was not the bill's.
 	ErrTypeCurrencyMismatch = "CurrencyMismatch"
-	// ErrTypeDuplicateItem means the bill already has a line item under this
+	// ErrTypeDuplicateItem means the bill already holds a line item under this
 	// idempotency key, and the add reached the workflow by a route the Temporal
-	// server could not dedupe — a plain retry through the API is replayed by the
-	// server instead, because the key is the update's id. The item is not
-	// accrued twice and the caller is told, rather than handed a success
-	// carrying figures it did not send.
+	// server could not dedupe. A plain API retry never produces it, since the key
+	// is the update's id and the server replays the first result.
 	ErrTypeDuplicateItem = "DuplicateLineItem"
 	// ErrTypeInvalidItem covers the request being unusable on its own terms: no
 	// idempotency key, or an amount that cannot be added to the running total.
@@ -82,12 +76,12 @@ const PeriodLayout = "2006-01"
 // cannot poll each other's tasks. Locally this also keeps a worker started by
 // `encore test` from stealing work from `encore run`.
 //
-// It is derived here, from a package both sides import, rather than configured
-// per-service like the namespace and the address, because its disagreement
-// would be the silent one: the API would keep opening bills onto a queue nobody
-// polls, answering 201 the whole time. Deriving it removes that failure instead
-// of detecting it. The two settings that are still configured twice keep the
-// exposure, which is what billing.WorkerHealth is for.
+// It is derived from a package both services import rather than configured
+// per-service like the namespace and the address, because its disagreement would
+// be the silent one: the API would keep opening bills onto a queue nobody polls,
+// answering 201 throughout. Deriving it removes that failure instead of
+// detecting it. The two settings still configured twice keep the exposure, which
+// is what billing.WorkerHealth is for.
 func TaskQueue(envName string) string { return envName + "-billing" }
 
 // PersistBillActivity is the registered name of the activity that maintains the
@@ -102,9 +96,9 @@ const PersistBillActivity = "PersistBill"
 // PersistBillRequest is the PersistBillActivity argument: the bill as the
 // workflow currently sees it, plus the charge outcome once there is one.
 //
-// The whole bill is sent every time rather than a delta, which is what makes
-// the activity a plain idempotent upsert — the right shape for something
-// Temporal may run more than once.
+// The whole bill is sent every time rather than a delta, which makes the
+// activity a plain idempotent upsert — the right shape for something Temporal
+// may run more than once.
 type PersistBillRequest struct {
 	Bill BillState `json:"bill"`
 	// Charge is set only on the final write, when the bill is sealed. Its
@@ -184,13 +178,12 @@ func (in BillInput) validate() error {
 
 // Bounds on the client-supplied parts of a line item.
 //
-// They live here, in the package that owns the bill's invariants, rather than
-// in the API layer that first meets them, because the thing they protect is the
-// workflow. A bill's history is append-only and finite, so an unbounded
-// description or idempotency key is what eventually pushes a bill past
-// Temporal's history limit and gets it terminated — and an add sent straight to
-// Temporal with the CLI never passes through the API at all. A bound enforced
-// only at the edge is not a bound on the thing at risk.
+// They live here rather than in the API layer that first meets them because the
+// thing they protect is the workflow: a bill's history is append-only and
+// finite, so an unbounded description is what eventually pushes a bill past
+// Temporal's history limit and gets it terminated. An add sent with the CLI
+// never passes through the API, and a bound enforced only at the edge is not a
+// bound on the thing at risk.
 const (
 	// MaxDescriptionLen bounds a line item's description, in bytes.
 	MaxDescriptionLen = 512
@@ -207,16 +200,14 @@ var ItemIDPattern = regexp.MustCompile(
 // AddLineItemRequest is the add-line-item payload, for both the signal and the
 // update.
 //
-// ID is a required idempotency key, and required of every caller: delivery is
-// at-least-once on either transport, so the same add can arrive twice. The
-// billing service sends it as the update's id, which is what lets the Temporal
-// server answer a retry with the original result; the workflow dedupes on this
-// field as well, for the repeats the server never sees — over the signal, where
-// there is nobody to answer, such a repeat is logged and dropped.
+// ID is a required idempotency key: delivery is at-least-once on either
+// transport, so the same add can arrive twice. The billing service sends it as
+// the update's id, which lets the Temporal server answer a retry with the
+// original result, and the workflow dedupes on it too for the repeats the server
+// never sees.
 //
-// The key is never generated on the caller's behalf. A key the server invents
-// is a different key on every retry, which makes a retried fee a second fee —
-// the one mistake in this API that costs a customer money.
+// It is never generated on the caller's behalf. A key the server invents is a
+// different key on every retry, which makes a retried fee a second fee.
 type AddLineItemRequest struct {
 	ID          string      `json:"id"`
 	Description string      `json:"description"`

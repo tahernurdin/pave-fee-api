@@ -690,7 +690,7 @@ Capture against a warm app — a cold start records `WORKFLOW_TASK_TIMED_OUT` ev
 fixture. When a change legitimately alters the command sequence, add a fixture for the new shape
 rather than re-capturing the old ones.
 
-**The fake Temporal client.** The service depends on an eight-method `temporalClient` interface rather
+**The fake Temporal client.** The service depends on a nine-method `temporalClient` interface rather
 than on `client.Client`, so a test can construct a `Service` by hand and drive the branches a real
 server will not produce on demand: an add landing on a workflow that completed a millisecond earlier
 (409, not 404), each refusal the update's validator can return mapped to its status, the

@@ -23,10 +23,10 @@ import (
 //
 // client.Client covers everything done to a workflow, but a namespace's
 // configuration is reachable only through WorkflowService(), whose interface is
-// the entire frontend API. Narrowing it to one method here keeps callers able to
-// state their dependency as "describes a namespace" rather than "holds the whole
-// frontend surface" — which matters for billing.temporalClient, whose value is
-// that it is small enough to fake.
+// the entire frontend API. Narrowing it to one method here lets a caller state
+// its dependency as "describes a namespace" rather than "holds the whole
+// frontend surface" — which is what keeps billing.temporalClient small enough
+// to fake.
 //
 // It wraps rather than replaces, and the distinction is load-bearing:
 // worker.New type-asserts its argument to the SDK's own client type and panics

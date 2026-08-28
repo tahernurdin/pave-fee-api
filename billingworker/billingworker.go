@@ -5,19 +5,17 @@
 // BillWorkflow, and runs the activities the workflow schedules — charging a
 // closed bill, and maintaining the SQL projection.
 //
-// It is a separate service so that it is a separate process: a worker
-// co-located with the API scales with request traffic rather than with the
-// number of bills in flight, shares a blast radius with it, and cannot be
-// restarted without dropping requests. Splitting it also means workflow
-// progress no longer stops when the API is redeployed.
+// It is a separate service so that it is a separate process: a worker co-located
+// with the API scales with request traffic rather than with the number of bills
+// in flight, shares a blast radius with it, and cannot be restarted without
+// dropping requests or halting every workflow in progress.
 //
-// The split costs one thing: the two services now have to agree on a Temporal
+// The split costs one thing: the two services have to agree on a Temporal
 // namespace and address — the task queue is derived by workflow.TaskQueue, so
-// that one cannot drift — and if they disagree, or if this service simply fails
-// to come up, the API keeps opening bills onto a queue nobody polls, answering
-// 201 the entire time. billing.WorkerHealth is what detects that, from the side
-// that publishes; Health below reports where this side polls, which is the
-// other half of the same diagnosis.
+// that one cannot drift — and if they disagree, or if this service fails to come
+// up, the API keeps opening bills onto a queue nobody polls. billing.WorkerHealth
+// detects that from the publishing side; Health below reports where this side
+// polls, the other half of the same diagnosis.
 package billingworker
 
 import (
@@ -107,13 +105,11 @@ type HealthResponse struct {
 //
 // Answering at all is the substance of it: Encore builds the service struct
 // before it can serve a request, so a response means the Temporal dial and
-// worker.Start both succeeded. It says nothing about polling still being live
-// afterwards — a worker that started and then lost the frontend keeps answering
-// 200 here, and only billing.WorkerHealth's poller count sees that.
-//
-// The namespace and address are reported because they are the half of a
-// configuration mismatch that lives on this side — billing.WorkerHealth holds
-// the other half, and it is the one that can see the two disagree.
+// worker.Start both succeeded. It says nothing about polling still being live —
+// a worker that started and then lost the frontend keeps answering 200, and only
+// billing.WorkerHealth's poller count sees that. The namespace and address are
+// reported because they are the half of a configuration mismatch that lives on
+// this side.
 //
 // Private: an operational signal and a readiness probe, not part of the fees
 // API.

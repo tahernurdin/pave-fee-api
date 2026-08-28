@@ -66,10 +66,9 @@ type Invoice struct {
 // calendar month it is created in, which is what lets the month be part of the
 // bill id and what makes two of a customer's bills unable to overlap.
 //
-// Shortening a bill so the period-end timer can be watched is a property of the
-// environment, not of the request: see Config.MaxPeriodSeconds. Keeping it out
-// of here is what lets this contract be identical everywhere — no field that
-// works in one environment and is refused in another.
+// Shortening a bill so the period-end timer can be watched belongs to the
+// environment rather than the request — see Config.MaxPeriodSeconds — which is
+// what keeps this contract identical everywhere.
 type CreateBillParams struct {
 	CustomerID string `json:"customer_id"`
 	Currency   string `json:"currency"`
@@ -87,18 +86,16 @@ type CreateBillResponse struct {
 // AddLineItemParams accrues one fee onto an open bill.
 type AddLineItemParams struct {
 	// ID is a required idempotency key, and it behaves the way the name is
-	// usually meant: the fee lands on the bill exactly once however many times
-	// it arrives, and a repeat replays the original response — 200 with the item
-	// as first accrued — rather than reporting a collision. The key is the id of
-	// the Temporal Update that carries the item, so the dedupe and the replay are
+	// usually meant: the fee lands on the bill exactly once however many times it
+	// arrives, and a repeat replays the original response — 200 with the item as
+	// first accrued — rather than reporting a collision. The key is the id of the
+	// Temporal Update that carries the item, so the dedupe and the replay are
 	// both the server's, not a table this service keeps.
 	//
-	// The server does not supply one when it is absent, and used to. A key the
-	// server invents is a new key on every attempt, so it dedupes nothing; it
-	// only satisfies the workflow's "id is required" rule without providing the
-	// property that rule exists for. Since a client that timed out cannot tell a
-	// lost request from a lost response, that default made the ordinary failure
-	// mode a second fee on the customer's bill. Absent is now a 400.
+	// It is never defaulted, and an absent one is a 400. A key the server invents
+	// is a new key on every attempt, so it dedupes nothing — and since a client
+	// that timed out cannot tell a lost request from a lost response, that would
+	// make the ordinary failure mode a second fee on the customer's bill.
 	ID string `json:"id"`
 
 	Description string `json:"description"`
@@ -115,14 +112,9 @@ type AddLineItemParams struct {
 	Currency string `json:"currency"`
 }
 
-// AddLineItemResponse is returned with 200 OK.
-//
-// This endpoint used to answer 202, and that was the honest code at the time:
-// an item was sent as a signal, which the server acknowledges before the
-// workflow has looked at it, so "accepted, and will be applied" was the most
-// that could be claimed. It is now sent as an update and this response is
-// written after the workflow has applied it, so there is no longer a gap
-// between accepted and on the bill for a 202 to describe.
+// AddLineItemResponse is returned with 200 OK rather than 202: the item is sent
+// as an update, so this response is written after the workflow has applied it
+// and there is no gap between accepted and on the bill for a 202 to describe.
 type AddLineItemResponse struct {
 	BillID string `json:"bill_id"`
 
@@ -131,11 +123,10 @@ type AddLineItemResponse struct {
 	// invents one.
 	ItemID string `json:"item_id"`
 
-	// Item is the line item as the bill now holds it, which is not merely the
-	// request echoed back: AddedAt is the workflow's clock, so it is a figure
-	// the API could not have invented. A repeat of an earlier add arrives here
-	// too, carrying that first accrual unchanged — which is what makes the
-	// figures in this response safe to record on a retried call.
+	// Item is the line item as the bill now holds it, not merely the request
+	// echoed back: AddedAt is the workflow's clock. A repeat of an earlier add
+	// carries that first accrual unchanged, which is what makes these figures
+	// safe to record on a retried call.
 	Item LineItem `json:"item"`
 }
 

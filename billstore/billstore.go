@@ -1,12 +1,10 @@
 // Package billstore is the SQL projection of the bills Temporal holds.
 //
-// It exists as its own package because the projection has two users on opposite
-// sides of the app: the billing service reads it to answer GETs and listings,
-// and the billingworker service writes it from the PersistBill activity, since
-// that is where activities execute. Before this package the two halves of one
-// table lived in two services, each with its own copy of the status vocabulary
-// and its own private knowledge of the column list, and nothing checked that the
-// INSERT and the SELECT still agreed.
+// It is its own package because the projection has two users on opposite sides
+// of the app: the billing service reads it to answer GETs and listings, and the
+// billingworker service writes it from the PersistBill activity, since that is
+// where activities execute. Keeping the INSERT and the SELECTs together is what
+// stops the two halves of one table drifting apart.
 //
 // It deliberately knows nothing about HTTP. It returns workflow types and plain
 // rows, never wire types, and plain errors, never errs codes — a store that
@@ -14,8 +12,8 @@
 // forbids a non-service package from declaring or naming an infrastructure
 // resource (E1814: "Infrastructure resources can only be referenced within
 // services"), so the database is handed in by whichever service constructed the
-// Store. That is why billing still declares the database and owns the
-// migrations: the schema lives with a service, the queries live here.
+// Store. That is why billing still declares it and owns the migrations: the
+// schema lives with a service, the queries live here.
 package billstore
 
 import (
@@ -120,41 +118,27 @@ func (s *Store) Upsert(ctx context.Context, bill workflow.BillState, charge *wor
 		invoiceJSON = encoded
 	}
 
-	// Two guards decide whether the write lands, and they refuse different things.
+	// Two guards in the WHERE clause, refusing different things.
 	//
-	// The first stops a late retry of the open write from reverting a bill that
-	// has since closed. Activity attempts can overlap, and a projection that can
-	// go backwards is worse than one that lags. A sealed write is exempt because
-	// it is the write that repairs a row, and it necessarily arrives at a row
-	// that is already closed.
+	// The first stops a late retry of the open write reverting a bill that has
+	// since closed: attempts can overlap, and a projection that goes backwards is
+	// worse than one that lags. A sealed write is exempt, being the write that
+	// repairs a row and so necessarily meeting a closed one.
 	//
-	// The second makes the invoice column write-once. A sealed invoice is
-	// immutable, and this is the only place that fact can be enforced against
-	// every writer: an id whose run was terminated after its invoice committed is
-	// one Temporal will happily let a second bill reuse, and that second bill's
-	// close would otherwise overwrite an invoice that has already been charged.
-	// The equality arm is what keeps the activity's at-least-once contract — a
-	// retry of the same seal carries the same invoice and must still land — so
-	// only a *different* invoice under an id that already has one is refused.
+	// The second makes the invoice column write-once. Temporal will let a second
+	// bill reuse an id whose run was terminated after its invoice committed, and
+	// that bill's close would otherwise overwrite an invoice already charged. The
+	// equality arm keeps the at-least-once contract — a retried seal carries the
+	// same invoice and must still land — so only a *different* invoice under an
+	// id that already has one is refused.
 	//
-	// The SET list carries every column a *later run under the same id* can
-	// legitimately change, and no more. customer_id, currency, period and
-	// period_start are all derived from the bill id, so a row keyed on that id
-	// can never disagree with them and re-assigning them would be noise.
-	// opened_at is the one that genuinely differs: when a run dies unsealed and
-	// the month is created again, the replacement bill opened at its own moment,
-	// not the dead one's — and opened_at is both the listing's sort key and half
-	// the keyset cursor, so leaving it stale sorts the live bill by a timestamp
-	// belonging to a bill that no longer exists.
-	//
-	// It moves forward only, because the two guards above do not cover it. A
-	// terminated run's open write can still be in flight when its replacement's
-	// lands, and it arrives at a row that is open and uninvoiced — so both guards
-	// admit it, and a plain assignment would hand the sort key back to the dead
-	// run. GREATEST is the same "a projection that can go backwards is worse than
-	// one that lags" rule the first guard states, applied to the one column that
-	// escapes it. A replacement can never open earlier than the run it replaces,
-	// so the smaller value is never the right one.
+	// The SET list carries only what a later run under the same id can change.
+	// customer_id, currency, period and period_start are derived from the bill
+	// id, so a row keyed on it cannot disagree with them. opened_at can differ,
+	// and it is the sort key and half the keyset cursor — GREATEST because
+	// neither guard covers it (a dead run's open write can still be in flight,
+	// arriving at a row that is open and uninvoiced) and a replacement never
+	// opens earlier than the run it replaces.
 	var written string
 	err := s.db.QueryRow(ctx, `
 		INSERT INTO bills (
@@ -188,16 +172,15 @@ func (s *Store) Upsert(ctx context.Context, bill workflow.BillState, charge *wor
 		// routine or an emergency.
 		//
 		// For the open write it is routine: a retry that lost a race with the
-		// close is exactly what the first guard is for, and reporting it would
-		// make the activity retry something that is already correct.
+		// close is what the first guard is for, and reporting it would make the
+		// activity retry something already correct.
 		//
-		// For a sealed write it is not. Reaching here means this bill produced an
-		// invoice that disagrees with one already stored under its id, which
-		// means the month was billed twice. Returning an error parks the workflow
-		// in `closing` — the persist activity retries without limit — so the bill
-		// stays visibly stuck instead of quietly replacing a charged invoice with
-		// a second one. That is the same trade the retry policy makes everywhere
-		// else here: a stuck bill someone will find beats a silent loss.
+		// For a sealed write it is not — this bill's invoice disagrees with one
+		// already stored under its id, so the month was billed twice. Erroring
+		// parks the workflow in `closing`, since the persist activity retries
+		// without limit, leaving the bill visibly stuck rather than quietly
+		// replacing a charged invoice. A stuck bill someone will find beats a
+		// silent loss.
 		if charge != nil {
 			return fmt.Errorf(
 				"refusing to overwrite the sealed invoice for bill %s: an invoice is already "+

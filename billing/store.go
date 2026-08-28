@@ -14,24 +14,23 @@ import (
 
 // billsDB is the projection of Temporal's state, not a second source of truth.
 //
-// Temporal remains the system of record: bills are created by starting a
-// workflow, changed only by signalling one, and an open bill's live figures
-// still come from its query handler. This database holds what a workflow has
-// told it, written by the workflow itself through the PersistBill activity —
-// which runs in the billingworker service, since that is where activities
-// execute. This service only reads it.
+// Temporal remains the system of record: an open bill's live figures come from
+// its query handler, and this database holds only what a workflow has told it,
+// written by the workflow itself through the PersistBill activity. That activity
+// runs in billingworker, since that is where activities execute; this service
+// only reads.
 //
 // The database is declared here, with its migrations, because this is the
-// service that owns the schema; billingworker reaches it through
-// sqldb.Named("billing"). The queries themselves live in the billstore package,
-// which both services hand this database to — Encore does not allow a package
-// outside a service to name an infrastructure resource, so the declaration
-// cannot move there with them.
+// service that owns the schema — billingworker reaches it through
+// sqldb.Named("billing"). The queries live in the billstore package, which both
+// services hand this database to: Encore does not allow a package outside a
+// service to name an infrastructure resource, so the declaration cannot move
+// there with them.
 //
-// It exists for one reason: a completed workflow's history is deleted when the
-// namespace's retention period lapses — a day on the dev server, at most 90
-// days on Temporal Cloud — and an invoice has to outlive that by years. It also
-// gives listings a real query engine instead of Temporal's visibility index.
+// It exists because a completed workflow's history is deleted when the
+// namespace's retention period lapses — a day on the dev server, at most 90 on
+// Temporal Cloud — and an invoice has to outlive that by years. It also gives
+// listings a real query engine instead of Temporal's visibility index.
 var billsDB = sqldb.NewDatabase("billing", sqldb.DatabaseConfig{
 	Migrations: "./migrations",
 })
